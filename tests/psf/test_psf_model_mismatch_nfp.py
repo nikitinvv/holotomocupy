@@ -132,12 +132,12 @@ def _probe(cl, truth, crop, traj, step):
         orig(vars, i, writer)
         if step <= 0 or i % step:
             return
-        f0 = cl.min(vars['prb'], vars['proj'], vars['pos'])   # collective
+        f0 = cl.min(vars)   # collective
         if cl.rank:
             return
         p = vars['proj'].get()
         got = {'delta': -p.real[crop], 'beta': p.imag[crop],
-               'prb': np.abs(vars['prb'].get())}
+               'prb': np.abs(vars['prb'][0].get())}
         row = dict(iter=i, f0=f0)
         for c in CHANNELS:
             for k, v in zip(('corr', 'rms', 'hif'), metrics(got[c], truth[c])):
@@ -170,7 +170,7 @@ def run(a, sig_gen, sig_rec, proj_gt, prb_gt, pos, pos_err, nobj, comm, rho,
         seeds = np.random.SeedSequence(20251119).spawn(a.ntheta)
         for j in range(cl.end_theta - cl.st_theta):
             rng = np.random.default_rng(seeds[cl.st_theta + j])
-            cl.data[j] = (rng.poisson(np.clip(cl.data[j], 0, None) * a.photons)
+            cl.data[0, j] = (rng.poisson(np.clip(cl.data[0, j], 0, None) * a.photons)
                           / a.photons).astype('float32')
 
     # ---- swap the model's PSF to the RECONSTRUCTION value --------------------
@@ -185,8 +185,8 @@ def run(a, sig_gen, sig_rec, proj_gt, prb_gt, pos, pos_err, nobj, comm, rho,
 
     tbl = cl.table.copy()
     rec_proj = cl.vars['proj'].get()
-    rec_prb = cl.vars['prb'].get()
-    e1 = float(np.abs(cl.vars['pos'].get() - pos[cl.st_theta:cl.end_theta]).mean())
+    rec_prb = cl.vars['prb'][0].get()
+    e1 = float(np.abs(cl.vars['pos'][0].get() - pos[cl.st_theta:cl.end_theta]).mean())
     del cl
     cp.get_default_memory_pool().free_all_blocks()
     return rec_proj, rec_prb, e1, tbl

@@ -113,23 +113,30 @@ def read_tiff(name):
 def timer(func):
     """Log wall time and memory for a call, but only when DEBUG is enabled.
 
-    @timer sits on hot paths (redot_batch, linear_batch, hessian_cascade, ...)
+    @timer sits on hot paths (redot_batch, linear_batch, hessian3, ...)
     that run many times per iteration, and the RSS query, memGetInfo() call and
     f-string cost real time. The isEnabledFor() guard makes the decorator very
     nearly free when DEBUG logging is off, which is the normal case.
     """
     @wraps(func)
     def wrapper(*args, **kwargs):
-        if not logger.isEnabledFor(logging.DEBUG):
+        # a call nested in the same function (Tomo.fwd's per-chunk GPU branch)
+        # is part of the outer call's time
+        if wrapper.depth or not logger.isEnabledFor(logging.DEBUG):
             return func(*args, **kwargs)
         start  = time.time()
-        result = func(*args, **kwargs)
+        wrapper.depth += 1
+        try:
+            result = func(*args, **kwargs)
+        finally:
+            wrapper.depth -= 1
         elapsed = time.time() - start
         mem = _process.memory_info().rss / 1024**3
         free, total = cp.cuda.runtime.memGetInfo()
         gpu_mem = (total - free) / 1024**3
         logger.debug(f"{func.__name__}: {elapsed:.4f} sec, process memory {mem:.2f} GB, GPU memory {gpu_mem:.2f} GB")
         return result
+    wrapper.depth = 0
     return wrapper
 
 
@@ -181,3 +188,17 @@ def apply_args(obj, args, **defaults):
     for key, value in defaults.items():
         if not hasattr(obj, key):
             setattr(obj, key, value)
+
+
+def circular_mask(n, mask_r):
+    """Smoothed disc x^2 + y^2 < mask_r on [-1, 1]^2, n x n float32; 1.0 if mask_r <= 0."""
+    if mask_r <= 0:
+        return 1.0
+    t1d = np.linspace(-1, 1, n)
+    x, y = np.meshgrid(t1d, t1d)
+    circ  = (x**2 + y**2 < mask_r).astype("float32")
+    g     = np.exp(-(20**2) * (x**2 + y**2))
+    fcirc = np.fft.fftshift(np.fft.fft2(np.fft.fftshift(circ)))
+    fg    = np.fft.fftshift(np.fft.fft2(np.fft.fftshift(g)))
+    mask  = np.fft.fftshift(np.fft.ifft2(np.fft.fftshift(fcirc * fg))).real.astype("float32")
+    return mask / np.amax(mask)

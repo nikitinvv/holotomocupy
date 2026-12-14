@@ -29,10 +29,9 @@ def make(cls, sigma, masked):
     s.psf_sigma, s.psf_w = psf_taps(sigma)
     s.model = 'intensity'                # the misfit-model knob both classes read
     s.nz = NZ
-    s._clear_mask()
+    s._set_mask()
     if masked:
-        s._mask_y = cp.ones((N, NZ, 1), 'float32')
-        s._mask_x = cp.ones((N, 1, NX), 'float32')
+        s._W = cp.ones((N, NZ, NX), 'float32')
     return s
 
 rng = np.random.default_rng(0)

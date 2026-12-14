@@ -33,7 +33,7 @@ bibtex_default_style = 'unsrt'
 
 # Everything that needs a GPU, an MPI runtime or a beamline file format.
 autodoc_mock_imports = [
-    'cupy', 'cupyx', 'mpi4py', 'h5py', 'nvtx', 'dxchange', 'tifffile',
+    'cupy', 'cupyx', 'mpi4py', 'h5py', 'dxchange', 'tifffile',
     'pandas', 'psutil', 'matplotlib',
 ]
 

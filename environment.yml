@@ -23,5 +23,4 @@ dependencies:
   - pip
   - pip:
       - cupy-cuda12x
-      - nvtx
       - dxchange

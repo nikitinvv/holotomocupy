@@ -180,8 +180,8 @@ cl.BH()
 # ---------------------------------------------------------------------------
 # Collect results and write HDF5
 # ---------------------------------------------------------------------------
-pos_final_local = cl.vars['pos'].get()
-pos_init_local  = cl.pos_init.get()
+pos_final_local = cl.vars['pos'][0].get()
+pos_init_local  = cl.pos_init[0].get()
 pos_err_local   = pos_final_local - pos_init_local
 
 all_pos_err = comm.gather(pos_err_local, root=0)
@@ -190,7 +190,7 @@ if rank == 0:
     logger.info(f'position errors y (pix): max={np.abs(pos_err[:,0]).max():.4f}  mean={np.abs(pos_err[:,0]).mean():.4f}  std={pos_err[:,0].std():.4f}')
     logger.info(f'position errors x (pix): max={np.abs(pos_err[:,1]).max():.4f}  mean={np.abs(pos_err[:,1]).mean():.4f}  std={pos_err[:,1].std():.4f}')
 
-    prb_np  = cl.vars['prb'].get()
+    prb_np  = cl.vars['prb'][0].get()
     proj_np = cl.vars['proj'].get()
 
     os.makedirs(os.path.dirname(h5_out) or '.', exist_ok=True)

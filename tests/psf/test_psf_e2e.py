@@ -108,7 +108,7 @@ def make_args(psf_sigma, niter=8, **kw):
     a = SimpleNamespace(
         nz=nz, n=n, nzobj=nzobj, nobj=nobj,
         ntheta=ntheta, ndist=ndist, nchunk=nchunk, niter=niter, start_iter=0,
-        rho=[1, 0.05, 0.02, 0], lam_prbfit=LAM_PRBFIT, lam_laplacian=0,
+        rho=[1, 0.05, 0.02], lam_prbfit=LAM_PRBFIT, lam_laplacian=0,
         checkpoint_step=-1, error_step=1, vis_step=-1, check_approx=False,
         energy=energy, focustodetectordistance=focustodetectordistance,
         z1=z1, detector_pixelsize=detector_pixelsize, theta=theta,
@@ -212,7 +212,7 @@ L = np.array([0.4, 0.283, 0.2, 0.141, 0.1, 0.071, 0.05], dtype='float32')
 for j in range(ndist):
     cl._dist_idx = j
     mk = cp.asarray(cl.mask_1d[j][:ntheta])  # BH hands the F0 family a GPU chunk
-    cl._mask_y, cl._mask_x = mk[:, :cl.nz, None], mk[:, None, cl.nz:]
+    cl._set_mask(mk)
     x0 = cp.asarray(rc((ntheta, nz, n))) + 0.5
     rf = cp.asarray(np.abs(r2.standard_normal((ntheta, nz, n))).astype('float32'))
     dx0 = x0 * rf * np.float32(0.3)
@@ -347,10 +347,9 @@ print("4. the generator and the model agree exactly, and only, at the matching s
 # cell reads ~6e-5, eleven orders up.
 def set_proj(cl):
     """proj = R(obj / norm_const), the normalisation gen_data uses."""
-    cl.setup_shrink(cl.vars)
+    cl.setup_shrink()
     cl.vars['obj'] /= cl.norm_const
-    cl.fwd_tomo(cl.vars['obj'], out=cl.proj_tmp)
-    cl.redist(cl.proj_tmp, cl.vars['proj'])
+    cl.cl_tomo.fwd(cl.vars['obj'], cl.vars['proj'])
     cl.vars['obj'] *= cl.norm_const
 
 
@@ -361,8 +360,7 @@ def misfit(psf_sigma, data, sol):
     cl.vars['obj'][:], cl.vars['prb'][:], cl.vars['pos'][:] = sol
     cl.cl_prb_term.gen_ref(cl.vars['prb'], cl.ref)
     set_proj(cl)
-    v = float(cl.min(cl.vars['prb'], cl.vars['obj'], cl.vars['pos'],
-                     cl.vars['proj'], cl.vars['tp']))
+    v = float(cl.min(cl.vars))
     free(cl)
     return v
 

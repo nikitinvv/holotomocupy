@@ -75,7 +75,7 @@ def check_kernels():
     rc = object.__new__(Rec)
     rc.psf_w = None
     rc.model = 'intensity'
-    rc._mask_y, rc._mask_x = my, mx
+    rc._W = my * mx                     # F0's weight, as _set_mask builds it
     rc.data_size = N
     rc.apply_F_from = lambda v, i: v    # gF0's cascade step, identity here
 

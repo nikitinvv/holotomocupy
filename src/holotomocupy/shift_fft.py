@@ -63,7 +63,8 @@ combine_d2curlySc = cp.ElementwiseKernel(
 class ShiftFFT():
     """Fourier-shift-theorem shift operator, chirp-z when m != 1.
 
-    Periodic BC on the (nzpsi × npsi) grid; coeff() is the identity.
+    Periodic BC on the (nzpsi × npsi) grid; no B-spline prefilter, so the
+    solvers pass psi itself where the cubic Shift takes coeff(psi).
     """
 
     def __init__(self, n, npsi, nz, nzpsi, nchunk=None, fused=True):
@@ -136,7 +137,6 @@ class ShiftFFT():
             except (ValueError, RuntimeError, OSError) as e:
                 logger.info(f"ShiftFFT: cupy path ({e})")
 
-        self.coeff_cache  = {}
 
     @staticmethod
     def _next_pow2(n):
@@ -358,25 +358,6 @@ class ShiftFFT():
         return Y
 
     # ------------------------------------------------------------------
-    # Coefficient-space cache (identity coeff, but API-compatible)
-    # ------------------------------------------------------------------
-
-    def coeff(self, psi):
-        """FFT shift needs no B-spline prefilter — identity."""
-        return psi
-
-    def coeff_cached(self, psi):
-        key = id(psi)
-        cached = self.coeff_cache.get(key)
-        if cached is None:
-            cached = self.coeff(psi)
-            self.coeff_cache[key] = cached
-        return cached
-
-    def coeff_cache_reset(self):
-        self.coeff_cache = {}
-
-    # ------------------------------------------------------------------
     # Forward / adjoint shift  S / S*
     # ------------------------------------------------------------------
 
@@ -408,14 +389,11 @@ class ShiftFFT():
         return self.from_complex(self.ifft2(S))
 
     def curlyS(self, psi, r, m):
-        return self.S(psi, r, m)   # coeff is identity in FFT mode
+        return self.S(psi, r, m)   # no prefilter in FFT mode
 
     # Back-projection shift (small grid -> large grid), for the Paganin guess
     # and step 5's stitch.  NOT Sadj: it resamples in the opposite direction
     # rather than transposing the operator.
-
-    def coeff_back(self, psi):
-        return psi
 
     def _chirpz_2d_back(self, X, m, ry, rx):
         """Separable 2-D chirp-z for the back direction.
@@ -458,7 +436,7 @@ class ShiftFFT():
         return self.from_complex(self.ifft2(C))
 
     def curlySback(self, psi, r, m):
-        return self.Sback(self.coeff_back(psi), r, m)
+        return self.Sback(psi, r, m)
 
     # ------------------------------------------------------------------
     # Coefficient-space variants
@@ -601,7 +579,7 @@ class ShiftFFT():
     # Magnification-aware *c variants, with m differentiable -- see Rec.F4 in
     # rec_mpi.py.  The direction e_a = Δr_a − tau_a·Δm_a varies over the output,
     # so each derivative field is shifted (_shift_spec) and then weighted.
-    # Δm == 0 short-circuits to the *c methods (every rho[tp] = 0 config).
+    # Δm == 0 short-circuits to the *c methods (always, now that m is fixed).
 
     @staticmethod
     def _is_zero(Delta):

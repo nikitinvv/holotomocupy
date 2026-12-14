@@ -1,6 +1,7 @@
 
 from mpi4py import MPI
 import numpy as np
+import cupy as cp
 from .utils import timer
 
 
@@ -185,3 +186,90 @@ class MPIClass:
         buf = np.array(vals, dtype='float64')
         self.comm.Allreduce(MPI.IN_PLACE, buf, op=MPI.SUM)
         return tuple(float(v) for v in buf)
+
+
+class BlockAlltoall:
+    """Alltoallv between flat buffers holding one contiguous block per rank,
+    counted in units of `unit` elements so counts stay under 2^31."""
+
+    def __init__(self, comm, scounts, rcounts, unit, dtype='complex64'):
+        self.comm = comm
+        base = MPI._typedict[np.dtype(dtype).char]
+        self.t = base.Create_contiguous(int(unit))
+        self.t.Commit()
+        sc, rc = np.asarray(scounts, 'int64') // unit, np.asarray(rcounts, 'int64') // unit
+        if sc.sum() > 2**31 - 1 or rc.sum() > 2**31 - 1:
+            raise ValueError("BlockAlltoall: buffer too large for int32 displacements")
+        cs = lambda c: np.concatenate(([0], np.cumsum(c)[:-1]))
+        self.s = (sc.astype('int32'), cs(sc).astype('int32'))
+        self.r = (rc.astype('int32'), cs(rc).astype('int32'))
+
+    def forward(self, send, recv):
+        self.comm.Alltoallv([send, self.s, self.t], [recv, self.r, self.t])
+
+    def backward(self, recv, send):
+        self.comm.Alltoallv([recv, self.r, self.t], [send, self.s, self.t])
+
+    def __del__(self):
+        try:
+            if not MPI.Is_finalized():
+                self.t.Free()
+        except Exception:
+            pass
+
+
+class DeviceAlltoall:
+    """BlockAlltoall on GPU buffers through NCCL grouped send/recv (NVLink,
+    or the NCCL network plugin across nodes).  Counts in complex64 elements."""
+
+    def __init__(self, nccl_comm, rank, scounts, rcounts):
+        self.nc, self.rank = nccl_comm, rank
+        cs = lambda c: np.concatenate(([0], np.cumsum(c)[:-1])).astype('int64')
+        self.s = (np.asarray(scounts, 'int64'), cs(scounts))
+        self.r = (np.asarray(rcounts, 'int64'), cs(rcounts))
+
+    def _move(self, send, s, recv, r):
+        from cupy.cuda import nccl
+        st = cp.cuda.get_current_stream()
+        sp, rp, me = send.data.ptr, recv.data.ptr, self.rank
+        if s[0][me]:                         # own block: a device copy
+            cp.cuda.runtime.memcpyAsync(rp + 8 * int(r[1][me]), sp + 8 * int(s[1][me]),
+                                        8 * int(s[0][me]),
+                                        cp.cuda.runtime.memcpyDeviceToDevice, st.ptr)
+        nccl.groupStart()
+        for p in range(len(s[0])):
+            if p == me:
+                continue
+            if s[0][p]:
+                self.nc.send(sp + 8 * int(s[1][p]), 2 * int(s[0][p]), nccl.NCCL_FLOAT32, p, st.ptr)
+            if r[0][p]:
+                self.nc.recv(rp + 8 * int(r[1][p]), 2 * int(r[0][p]), nccl.NCCL_FLOAT32, p, st.ptr)
+        nccl.groupEnd()
+
+    def forward(self, send, recv):
+        self._move(send, self.s, recv, self.r)
+
+    def backward(self, recv, send):
+        self._move(recv, self.r, send, self.s)
+
+
+def nccl_from_mpi(comm):
+    """An NCCL communicator over the ranks of an MPI communicator (one GPU each)."""
+    from cupy.cuda import nccl
+    uid = nccl.get_unique_id() if comm.Get_rank() == 0 else None
+    uid = comm.bcast(uid, root=0)
+    return nccl.NcclCommunicator(comm.Get_size(), uid, comm.Get_rank())
+
+
+def nccl_usable(comm):
+    """True when NCCL imports and no two ranks of a node share a GPU (NCCL refuses that)."""
+    try:
+        from cupy.cuda import nccl          # noqa: F401
+        ok = True
+    except Exception:
+        ok = False
+    node = comm.Split_type(MPI.COMM_TYPE_SHARED)
+    ids = node.allgather(cp.cuda.Device().pci_bus_id)
+    node.Free()
+    ok = ok and len(set(ids)) == len(ids)
+    return bool(comm.allreduce(int(ok), op=MPI.MIN))

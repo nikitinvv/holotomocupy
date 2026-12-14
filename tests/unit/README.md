@@ -14,10 +14,11 @@ it.
 | file | checks |
 |---|---|
 | [`test_env.py`](test_env.py) | every import, a visible CUDA device, a kernel that compiles and runs, MPI, parallel HDF5, which FFT backend resolved |
-| [`test_operators.py`](test_operators.py) | adjointness of `Tomo.R/RT` (both `nd`), `Shift.S/Sadj`, `ShiftFFT`, `Propagation.D/DT`, the PSF blur; `ShiftFFT` against `Shift`; `FBP(R u)` against `u` |
+| [`test_operators.py`](test_operators.py) | adjointness of `Tomo.fwd/adj` (both `nd`), `Shift.S/Sadj`, `ShiftFFT`, `Propagation.D/DT`, the PSF blur; `ShiftFFT` against `Shift`; `FBP(R u)` against `u` |
 | [`test_derivatives.py`](test_derivatives.py) | Taylor tests on the data misfit `F0` alone — first derivative order 2, second order 3 — for both models with and without the blur; `<gF0, y> == dF0[y]`; Hessian symmetry and its sign at the solution |
-| [`test_cascade.py`](test_cascade.py) | the levels above F0 — `F1` probe × propagate, `F2` exp(i psi), `F3` shift, `F4` demagnification — in composition: `<gF chain, y> == dF chain[y]` per variable, and Taylor order 2 and 3 of the composed objective |
-| [`test_mpi.py`](test_mpi.py) | `MPIClass.redist` both directions and round-trip, the allreduce helpers, a parallel HDF5 write/read, one device per rank |
+| [`test_cascade.py`](test_cascade.py) | the levels above F0 — `F1` probe × propagate, `F2` exp(i psi), `F3` shift at a fixed demagnification — in composition: `<gF chain, y> == dF chain[y]` per variable, and dF, d2F against central differences |
+| [`test_coded.py`](test_coded.py) | the coded aperture: `CodeWindow` vs the whole-plane shift, gather vs scatter, and `RecCoded` / `RecNFPCoded` gradient, Hessian and polarization through the production sweeps |
+| [`test_mpi.py`](test_mpi.py) | `MPIClass.redist` both directions and round-trip, `Tomo` and `Lamino` on N ranks (NCCL) == 1 rank, the allreduce helpers, a parallel HDF5 write/read, one device per rank |
 
 ## What the tests are actually checking
 
@@ -34,14 +35,28 @@ residual plausible. The amplitude model needs larger steps than the intensity
 one — its misfit is ~20× smaller, so its `h³` term reaches float32 rounding
 sooner.
 
-**The cascade is tested in composition, not level by level.** The three
-loops in `test_cascade.py` are copied from `gradients_cascade` and
-`hessian_cascade`, so what runs is the production chain; a direction that
-moves only `prb`, only `obj`, only `pos` or only `tp` then names the level
-that broke. Two conventions the test had to respect, both real: `gF3` returns
-the un-prefiltered `Deltapsi`, so the caller applies `cl_shift.coeff` once
-(as `gradients_cascade` does at `if last:`), and `mask_1d` is pinned host
-memory that `@gpu_batch` uploads in production.
+**The cascade is tested in composition, not level by level.** `test_cascade.py`
+calls the production per-chunk pieces (`apply_F_from`, `gradient_chain`,
+`hessian_sweep`, `_distance`, `_coeff`), so what runs is the production chain; a
+direction that moves only `prb`, only `obj` or only `pos` then names the level
+that broke. `gF3` returns the un-prefiltered `Deltapsi`, so the caller applies
+`cl_shift.coeff` once, as `gradient_local` does after the last distance.
+
+**The cascade's derivatives are checked by central differences, not by a
+Taylor-order fit.** In float32 the window between a pre-asymptotic top step
+and rounding is about one octave of `h` on this nonlinear chain, so a fitted
+slope passed or failed depending on the random seed (the old fit failed at
+seeds 6-8). `(f(x+hy) - f(x-hy))/2h` and `(f(x+hy) + f(x-hy) - 2f)/h²` are
+compared with dF and d2F at the best of five steps, to 1% plus the
+`FLOOR/h` (`FLOOR/h²`) a difference quotient cannot resolve; seeds 5-12 all
+pass with the worst case at 4% of its tolerance.
+
+**Coded aperture.** `test_coded.py` checks `CodeWindow` against the
+whole-plane FFT shift (exact at integer shifts, 1.6e-3 rms at subpixel ones on
+a 32 px window), gather against scatter, and `RecCoded` / `RecNFPCoded`
+through their production sweeps with nchunk below the frame count: gradient
+and Hessian against central differences per variable, and B(g, e) by
+polarization, which is where swapped shift coefficients would show.
 
 **Residuals at float32 rounding are not failures.** Once a Taylor residual
 reaches ~1e-7 of the objective it stops falling, and fitting a slope through

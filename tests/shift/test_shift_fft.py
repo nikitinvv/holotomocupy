@@ -240,7 +240,7 @@ def test_m_zero_shortcut():
     """Delta_m == 0 must reproduce the m-free methods bit for bit.
 
     The *mc methods short-circuit to the fused *c ones in that case, which is
-    the path every rho[tp] = 0 config takes, so it is worth pinning that the
+    the path every reconstruction takes, so it is worth pinning that the
     shortcut is not merely close but identical.
     """
     print("magnification: Delta_m = 0 falls back to the *c family")

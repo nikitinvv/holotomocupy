@@ -91,7 +91,7 @@ def run(a, sig_gen, sig_rec, truth, prb, pos, pos_err, theta, nobj, comm,
         energy=ENERGY, detector_pixelsize=PIXEL, focustodetectordistance=FOCUS_DET,
         z1=Z1[:a.ndist], theta=theta, ndist=a.ndist, ntheta=a.ntheta,
         nz=a.n, n=a.n, nzobj=nobj, nobj=nobj,
-        mask=0.9, lam_prbfit=2e-3, lam_laplacian=0, rho=[1, 0.05, 0.02, 0],
+        mask=0.9, lam_prbfit=2e-3, lam_laplacian=0, rho=[1, 0.05, 0.02],
         shift_type='cubic', psf_sigma=sig_gen,          # <- data are made with THIS
         niter=a.niter, nchunk=a.nchunk, checkpoint_step=-1,
         error_step=a.error_step, start_iter=0, comm=comm))

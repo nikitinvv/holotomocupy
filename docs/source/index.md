@@ -31,6 +31,8 @@ data to find.
 installation
 quickstart
 pipeline
+coded
+lamino
 testing
 ```
 

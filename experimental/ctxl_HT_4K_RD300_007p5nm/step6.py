@@ -101,7 +101,7 @@ ckpt = find_latest_checkpoint(args.path_out, args.start_iter)
 if ckpt:
     logger.info(f"Resuming from checkpoint: {ckpt}")
     reader.read_checkpoint(ckpt, out_obj=cl.vars['obj'], out_pos=cl.vars['pos'], out_prb=cl.vars['prb'],
-                           out_bd=cl.vars.get('bd'), out_tp=cl.vars['tp'])
+                           out_bd=cl.vars.get('bd'))
 elif getattr(args, 'init_vol', None):
     logger.info(f"Reading initial object from vol file: {args.init_vol}")
     reader.read_vol_obj(args.init_vol, out=cl.vars["obj"], scale=getattr(args, "init_vol_scale", 1.0))
@@ -118,8 +118,7 @@ else:
 if args.pos_checkpoint:
     logger.info(f"Overriding positions from: {args.pos_checkpoint}")
     logger.info(f"pos before override: {cl.vars['pos'][:1]}")
-    reader.read_pos_checkpoint(args.pos_checkpoint, out=cl.vars['pos'],
-                               out_tp=cl.vars['tp'])
+    reader.read_pos_checkpoint(args.pos_checkpoint, out=cl.vars['pos'])
     logger.info(f"pos after  override: {cl.vars['pos'][:1]}")
 
 # --- Run iterative reconstruction ---------------------------------------

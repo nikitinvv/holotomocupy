@@ -52,7 +52,6 @@ class Shift():
         if nchunk is not None:
             self._coeff_plan((nchunk, nzpsi, npsi))   # warm up the common shape
 
-        self._coeff_cache  = {}
         self._unit_mag     = {}      # ntheta -> owned ones((ntheta, 2))
 
         self._sk       = s_kernel
@@ -101,28 +100,13 @@ class Shift():
 
         One object-plane temporary instead of three: fft2 allocates it, the ifB3
         multiply is in place, and ifft2 transforms in place -- the same
-        overwrite_x pattern already used in Tomo.R/RT.
+        overwrite_x pattern already used in Tomo.fwd/adj.
         """
         with self._coeff_plan(tuple(psi.shape)):
             out = cufft.fft2(psi)
             out *= self.ifB3
             out = cufft.ifft2(out, overwrite_x=True)
         return out
-
-    def coeff_cached(self, psi):
-        """coeff(psi) memoized by id(psi). MUST be paired with explicit
-        coeff_cache_reset() at safe lifetime boundaries (e.g., per chunk):
-        id() values can be reused across distinct Python objects once an
-        earlier one is garbage-collected."""
-        key = id(psi)
-        cached = self._coeff_cache.get(key)
-        if cached is None:
-            cached = self.coeff(psi)
-            self._coeff_cache[key] = cached
-        return cached
-
-    def coeff_cache_reset(self):
-        self._coeff_cache = {}
 
     def unit_mag(self, ntheta):
         """Cached ones((ntheta, 2)) for callers that never magnify.

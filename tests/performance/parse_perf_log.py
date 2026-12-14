@@ -38,15 +38,18 @@ INFO_RE = re.compile(r'\[rank=\d+\]\s+(machine|job|perf-test|BH done):\s*(.+)')
 # ── category mapping ────────────────────────────────────────────────────────
 # Each iter's @timer calls are bucketed by function name into these groups.
 # Names are the @timer'd method names as they appear in the log:
-#   *_cascade / *_cascade3  the cascade sweeps in rec_mpi (3 = the fused form,
-#                           one sweep yielding B(g,g), B(g,e), B(e,e))
+#   gradient_local / hessian3_local  the cascade sweeps (hessian3_local yields
+#                           B(g,g), B(g,e), B(e,e) from one sweep); older logs
+#                           call them gradients_cascade / hessian_cascade3
+#   fwd / adj               Tomo's Radon transform and its adjoint, NCCL included
 #   gradient / hessian / hessian3   the extra_terms regularizers (Laplacian,
 #                           prb fit), which log under their own bare names
 # The hessian bucket is additionally split per hessian() invocation at print
 # time by split_hessians(); see the categories-rendering loop below.
 CATEGORIES = {
-    'gradient':     {'gradients_cascade', 'adj_tomo', 'fwd_tomo', 'gradient'},
-    'hessian':      {'hessian_cascade', 'hessian_cascade3', 'hessian', 'hessian3'},
+    'gradient':     {'gradient_local', 'gradients_cascade', 'gradient'},
+    'hessian':      {'hessian3_local', 'hessian_cascade', 'hessian_cascade3', 'hessian', 'hessian3'},
+    'tomo':         {'fwd', 'adj', 'fwd_tomo', 'adj_tomo'},
     'redist':       {'redist'},
     'linear_batch': {'linear_batch', 'linear_redot_batch'},
     'min':          {'min'},
@@ -107,7 +110,7 @@ def summarise_iter(calls):
 # them. Splitting on the cascade names gives the individual hessian-call
 # instances: 3 per iter on the classic path (beta-num, beta-den, alpha), 1 on
 # the fused path, where a single hessian_cascade3 yields all three forms.
-_HESSIAN_START = {'hessian_cascade', 'hessian_cascade3'}
+_HESSIAN_START = {'hessian3_local', 'hessian_cascade', 'hessian_cascade3'}
 _HESSIAN_INNER = CATEGORIES['hessian']
 
 def split_hessians(calls):

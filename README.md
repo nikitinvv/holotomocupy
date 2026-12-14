@@ -36,6 +36,8 @@ tests.
 - **`@gpu_batch` decorator** — automatically chunks data that exceeds GPU memory
 - **Modular operators** — tomographic projection (R / RT / FBP), Fresnel propagator, B-spline shifts; all reusable independently
 - **Bilinear-Hessian (BH) solver** — joint optimization of object, probe, and sample positions
+- **Coded aperture** — a moving code upstream of the sample, for NFP (fixed or moving sample) and for single-distance holotomography; code and code positions are reconstructed too (`holotomocupy.coded`, `docs/source/coded.md`)
+- **Laminography** — `lamino_angle` swaps the Radon transform for a USFFT laminography operator (1-D + 2-D USFFTs, three all-to-alls; on the GPU with NCCL transposes, about 2x faster than `Tomo` in one node), same scale as `Tomo` so everything else carries over (`holotomocupy.lamino`, `docs/source/lamino.md`)
 - **Checkpointing** — automatically resumes from the latest saved iteration; each checkpoint also writes a mid-slice TIFF of `obj_re` for quick visual inspection
 - **External initial guess** — load a pre-reconstructed `.vol` binary file (e.g. from a standard FBP pipeline) via `init_vol` in the config
 - **Position error monitoring** — RMS position errors per distance are logged at every checkpoint
@@ -55,7 +57,6 @@ tests.
 | mpi4py | MPI bindings |
 | h5py | HDF5 I/O — must be built with parallel (OpenMPI) support |
 | tifffile | TIFF I/O for checkpoint slices |
-| nvtx | NVIDIA NVTX profiling markers (used in the BH solver loop) |
 | dxchange | Tomography I/O utilities |
 | matplotlib | Visualization in notebooks |
 | NVIDIA mathDX *(optional)* | Enables the fused cuFFTDx kernels for the propagator and the FFT shift |
@@ -167,6 +168,15 @@ Joint iterative refinement of object, probe, and sample positions using the Bili
 ```bash
 mpirun -np <ngpus> ./bind.sh python step6.py config_step6.conf
 ```
+
+Each rank holds a z-slab of the object and a block of angles. The Radon
+transform (`Tomo.fwd`/`adj`) moves every z-chunk between the two through NCCL,
+GPU to GPU (NVLink in a node, GPUDirect RDMA across nodes), and copies only what
+the rank receives into its pinned host projections. Every rank needs its own
+GPU; Tomo stops with an error otherwise. On 16 Polaris nodes at n = 4096 this
+made the Radon part of an iteration 1.8x faster than the host MPI
+redistribution it replaced (26.7 -> 14.8 s at 12000 angles, 9.3 -> 5.8 s at
+4000).
 
 **Startup order of priority for initial object:**
 
@@ -383,6 +393,7 @@ energy=17.23                   # X-ray energy (keV)
 paganin=20                     # Paganin regularization constant
 rotation_center_shift=-8.78    # rotation center offset from detector center (pixels)
 mask=1.1                       # tomographic mask radius (fraction of detector half-width)
+lamino_angle=0                 # laminography tilt in degrees (0 = tomography)
 
 # Regularization
 lam_prbfit=3.1e-3              # probe fit weight
@@ -428,7 +439,7 @@ them with what they need and how long they take.
 ```bash
 tests/unit/run.sh                                    # start here, ~1 min
 tests/find_shifts_extra/run.sh                       # folders with a run.sh
-PYTHONPATH=src python tests/adjoint/test_adjoint_f1.py
+PYTHONPATH=src python tests/psf/test_psf.py          # the others run directly
 ```
 
 [`tests/unit/`](tests/unit/) is the one to run after any change to the solver:
@@ -445,6 +456,8 @@ src/holotomocupy/
     rec_mpi.py          # BH iterative solver (MPI-aware)
     rec_nfp_mpi.py      # near-field ptychography probe calibration solver (MPI-aware)
     tomo.py             # tomographic projection: R, RT, FBP (ramp/shepp/parzen), rec_tomo CG
+    lamino.py           # laminography L = F2^-1 G2 G1 (USFFT), MPI over three decompositions
+    coded.py            # coded aperture: RecCoded, RecNFPCoded
     shift.py            # B-spline sub-pixel shift operators (S, S*, curlyS, derivatives)
     shift_fft.py        # the same interface via the Fourier shift theorem
     autofocus.py        # entropy autofocus for the per-angle drift (step 7)

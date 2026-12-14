@@ -27,11 +27,6 @@ class _Cfg:
         self._source = source
         self._here = here
 
-    @property
-    def here(self):
-        """Directory holding the config file."""
-        return self._here
-
     def _conv(self, fn, key, fallback):
         if key not in self._c:
             if fallback is _MISSING:
@@ -87,24 +82,47 @@ def _load(config_file, interpolation=configparser.BasicInterpolation()):
     return _Cfg(parser["DEFAULT"], config_file, here)
 
 
-_MODELS = ('intensity', 'amplitude')
-
-
-def _parse_model(cfg):
-    """The data-misfit model: 'amplitude' (default) or 'intensity'.
-
-    See docs/source/pipeline.md for the derivation.  Switching to amplitude
-    wants lam_laplacian divided by ~4 (lam_prbfit and rho carry over) and makes
-    err ~4x smaller, so a config's runs either side of the switch are not
-    comparable.  The default changed on 2026-10-03: amplitude needs ~2.4x fewer
-    iterations purely from conditioning, so a config that does not pin model=
-    silently changed behaviour on that date.
-    """
-    model = cfg.str("model", fallback="amplitude").strip().lower()
-    if model not in _MODELS:
-        raise ValueError(f"{cfg._source}: model must be one of {_MODELS}, "
-                         f"got {model!r}")
-    return model
+def _solver_knobs(cfg, args):
+    """The solver keys step 6 (parse_args) and step 0 (_nfp_knobs) share."""
+    # Optional rho tuning: True coordinate-searches rho[prb], then rho[pos],
+    # around rho with short trials of rho_estimate_niter iterations
+    # (rho_search); rho_trial_error_step -1 keeps the trials silent, N > 0
+    # logs the error every N iterations inside each.
+    args.estimate_rho         = cfg.bool("estimate_rho",         fallback=False)
+    args.rho_estimate_niter   = cfg.int ("rho_estimate_niter",   fallback=16)
+    args.rho_trial_error_step = cfg.int ("rho_trial_error_step", fallback=-1)
+    # Detector pixels whose shifted footprint leaves the object grid carry only
+    # the shift kernel's boundary condition, so they are dropped (data_mask);
+    # the margin, in detector px, is slack on top of the worst-case shift.
+    args.mask_oob        = cfg.bool ("mask_oob",        fallback=True)
+    args.mask_oob_margin = cfg.float("mask_oob_margin", fallback=2.0)
+    # 2-D float32 TIFF of detector weights (0 = dead), relative to the config.
+    _dm                  = cfg.opt_str("detector_mask")
+    args.detector_mask   = cfg.rel(_dm) if _dm else None
+    # Detector PSF: one Gaussian on the detector intensity, sigma in px of the
+    # grid the data is on (binned in step 6: halve it at each ladder step).
+    args.psf_sigma = cfg.float("psf_sigma", fallback=0.0)
+    # Misfit model, 'intensity' (default) or 'amplitude'; see
+    # docs/source/pipeline.md.  Amplitude wants lam_laplacian divided by ~4
+    # (lam_prbfit and rho carry over) and makes err ~4x smaller, so runs either
+    # side of a switch are not comparable.  The default was amplitude from
+    # 2026-10-03 to 2026-12-13: a config without model= changed on both dates.
+    args.model = cfg.str("model", fallback="intensity").strip().lower()
+    if args.model not in ('intensity', 'amplitude'):
+        raise ValueError(f"{cfg._source}: model must be 'intensity' or "
+                         f"'amplitude', got {args.model!r}")
+    # Laplacian penalty on the projection; 0 = off.
+    args.lam_laplacian = cfg.float("lam_laplacian", fallback=0.0)
+    # Probe window, px: shift, multiply by the probe, propagate on nprb x nprb,
+    # crop to the detector.  0 = the detector size; nprb - n even.
+    args.nprb = cfg.int("nprb", fallback=0)
+    # 'fft' (default; periodic, so nobj must clear n + 2*max|pos|) or 'cubic' (B-spline).
+    args.shift_type = cfg.str("shift_type", fallback="fft")
+    # Fused cuFFTDx kernels for the propagator and the fft shift (cuPy if
+    # cuFFTDx is not found).
+    args.fused = cfg.bool("fused", fallback=True)
+    # Photon energy in keV; unset takes it from the scan metadata.
+    args.energy = cfg.float("energy", fallback=None)
 
 
 def _tomo(cfg, args, config_file):
@@ -116,6 +134,11 @@ def _tomo(cfg, args, config_file):
         raise SystemExit(f"tomo_method in {config_file} must be 'init' or 'dr1', "
                          f"got {args.tomo_method!r}")
     args.tomo_upsample = 1.5 if args.tomo_method == "dr1" else 1.0
+    # laminography: tilt of the rotation axis from perpendicular to the beam,
+    # degrees; 0 is tomography (Tomo, streamed from host memory)
+    args.lamino_angle = cfg.float("lamino_angle", fallback=0.0)
+    if args.lamino_angle != 0 and args.tomo_method != "init":
+        raise SystemExit(f"lamino_angle in {config_file} needs tomo_method = init")
 
 
 def parse_args(config_file):
@@ -142,33 +165,9 @@ def parse_args(config_file):
     args.paganin     = cfg.int("paganin")
     args.mask        = cfg.float("mask")
 
-    # Detector PSF: one Gaussian on the detector intensity, sigma in BINNED
-    # detector px.  Per-bin, so halve it at each step of the ladder.
-    args.psf_sigma = cfg.float("psf_sigma", fallback=0.0)  # binned detector px
-
-    args.model = _parse_model(cfg)
-
-    args.lam_prbfit    = cfg.float("lam_prbfit")
-    args.lam_laplacian = cfg.float("lam_laplacian", fallback=0.0)
-
-    args.rho = cfg.list("rho", float)
-    # Optional rho tuning: False (default) -> args.rho used as-is; True ->
-    # BH first coordinate-searches rho[prb, pos] around args.rho with short
-    # trials of rho_estimate_niter iterations. See rho_search.
-    args.estimate_rho       = cfg.bool("estimate_rho",       fallback=False)
-    args.rho_estimate_niter = cfg.int ("rho_estimate_niter", fallback=16)
-    # -1 (default) keeps rho_search's trials silent; N > 0 logs the
-    # error every N iterations inside each trial.
-    args.rho_trial_error_step = cfg.int("rho_trial_error_step", fallback=-1)
-
-    # Detector pixels that map back outside the object grid carry only the
-    # shift kernel's boundary condition, so Rec.setup_mask drops them.
-    # The margin is slack on top of the worst-case position shift, in det px.
-    args.mask_oob        = cfg.bool ("mask_oob",        fallback=True)
-    args.mask_oob_margin = cfg.float("mask_oob_margin", fallback=2.0)
-    # 2-D float32 TIFF of detector weights (0 = dead), relative to the config.
-    _dm                  = cfg.opt_str("detector_mask")
-    args.detector_mask   = cfg.rel(_dm) if _dm else None
+    _solver_knobs(cfg, args)
+    args.lam_prbfit = cfg.float("lam_prbfit")
+    args.rho        = cfg.list("rho", float)
 
     # Plot the real functional against the quadratic model that picked alpha
     # (Rec.check_approximation), every checkpoint_step iterations.  Not named
@@ -183,7 +182,7 @@ def parse_args(config_file):
     args.ndistchunk      = cfg.int("ndistchunk", fallback=0)
     args.checkpoint_step = cfg.int("checkpoint_step")
     args.error_step      = cfg.int("error_step")
-    args.start_iter = cfg.int("start_iter")
+    args.start_iter      = cfg.int("start_iter")
     # Hold positions at what read_pos set (step 7's drift, folded into
     # cshifts_final by steps15 step 3, included) for the first pos_start_iter
     # iterations: the object is still garbage there, so the position gradient
@@ -191,7 +190,7 @@ def parse_args(config_file):
     args.pos_start_iter = cfg.int("pos_start_iter", fallback=0)
 
     args.rotation_center_shift = cfg.float("rotation_center_shift")
-    args.bin           = cfg.int("bin")
+    args.bin                   = cfg.int("bin")
 
     # The binning step 7's correct_correct3D_extra.txt is WRITTEN in -- a
     # FACTOR (1, 2, 4 = bin-0 px per file px), not a level like `bin`.  Step 6
@@ -214,18 +213,10 @@ def parse_args(config_file):
         print(f"WARNING: correct3d_extra in {config_file} is retired and "
               f"ignored; step 3 applies the drift now. No file at {_stale}, "
               f"so this run is unaffected.")
-    # 'fft' (default; periodic, so nobj must clear n + 2*max|pos|) or 'cubic' (B-spline).
-    args.shift_type    = cfg.str("shift_type", fallback="fft")
-    # Fused cuFFTDx kernels for the propagator and the fft shift (cuPy if cuFFTDx is not found).
-    args.fused         = cfg.bool("fused", fallback=True)
-    # Probe window, px: shift, multiply by the probe, propagate on nprb x nprb,
-    # crop to the detector.  0 = the detector size.
-    args.nprb          = cfg.int("nprb", fallback=0)
     # Interpolation when a checkpoint is resumed at a finer binning (start_iter
     # > 0): 'nearest' (np.repeat, historical) or 'cubic' (Catmull-Rom).
     args.upsample_type = cfg.str("upsample_type", fallback="nearest")
     args.log_level     = cfg.str("log_level", fallback="WARNING")
-    args.energy        = cfg.float("energy", fallback=None)
     args.method        = cfg.int("method",        fallback=0)
     args.start_method  = cfg.int("start_method",  fallback=1)
 
@@ -261,40 +252,13 @@ def _nfp_knobs(cfg, args, checkpoint_step):
     args.error_step      = cfg.int("error_step",      fallback=32)
     args.rho             = cfg.list("rho", float)
     args.log_level       = cfg.str("log_level", fallback="INFO")
-    # True coordinate-searches rho[prb] then rho[pos] with short trials;
-    # rho[proj] is the reference scale.  rho_trial_error_step: -1 keeps the
-    # trials silent, N > 0 logs the error every N iterations inside each.
-    args.estimate_rho         = cfg.bool("estimate_rho",         fallback=False)
-    args.rho_estimate_niter   = cfg.int ("rho_estimate_niter",   fallback=16)
-    args.rho_trial_error_step = cfg.int ("rho_trial_error_step", fallback=-1)
-    # Out-of-grid detector mask (data_mask): pixels whose shifted footprint
-    # leaves the object grid are dropped; the margin covers the drift.
-    args.mask_oob        = cfg.bool ("mask_oob",        fallback=True)
-    args.mask_oob_margin = cfg.float("mask_oob_margin", fallback=2.0)
-    # 2-D float32 TIFF of detector weights (0 = dead), relative to the config.
-    _dm                  = cfg.opt_str("detector_mask")
-    args.detector_mask   = cfg.rel(_dm) if _dm else None
+    _solver_knobs(cfg, args)
     # Data-quality report at the start of BH (data_check.report_data).
     args.inspect_data   = cfg.bool ("inspect_data",   fallback=True)
     args.data_outlier_k = cfg.float("data_outlier_k", fallback=5.0)
     args.data_pixel_k   = cfg.float("data_pixel_k",   fallback=8.0)
-    # Detector PSF sigma in px of the grid the data is on (unbinned for NFP).
-    args.psf_sigma = cfg.float("psf_sigma", fallback=0.0)
     # Probe-fit weight to the measured flat (as in step 6); 0 = off.
     args.lam_prbfit = cfg.float("lam_prbfit", fallback=0.0)
-    # Probe window, px: shift, multiply by the probe, propagate on nprb x nprb,
-    # crop to the detector.  0 = n; nprb - n even.
-    args.nprb = cfg.int("nprb", fallback=0)
-    # Laplacian penalty on the projection, (lam / nobj^2) ||lap proj||^2; 0 = off.
-    args.lam_laplacian = cfg.float("lam_laplacian", fallback=0.0)
-    # 'amplitude' (default) or 'intensity'; orthogonal to psf_sigma.
-    args.model = _parse_model(cfg)
-    # Photon energy in keV; unset takes it from the scan metadata.
-    args.energy = cfg.float("energy", fallback=None)
-    # 'fft' (default; periodic, so nobj must clear n + 2*max|pos|) or 'cubic'.
-    args.shift_type = cfg.str("shift_type", fallback="fft")
-    # Fused cuFFTDx kernels for the propagator and the fft shift (cuPy if cuFFTDx is not found).
-    args.fused = cfg.bool("fused", fallback=True)
 
 
 def parse_args_step0(config_file):

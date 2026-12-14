@@ -33,6 +33,7 @@ def parse():
     p.add_argument('--npos', type=int, default=16, help='scan positions')
     p.add_argument('--niter', type=int, default=257, help='BH iterations')
     p.add_argument('--nchunk', type=int, default=8, help='positions per GPU pass')
+    p.add_argument('--rho', default='1,1,0.05', help='step scales proj,prb,pos')
     p.add_argument('--paganin', type=float, default=29.0,
                    help="delta/beta for the Paganin start (0 = start from zero)")
     p.add_argument('--out', default='./demo_out/nfp', help='output directory')
@@ -80,6 +81,9 @@ def paganin_projection(cl, data, ref, pos, nobj, delta_beta):
         one = cl.cl_shift.curlySback(ones, r, m)[0].real
         acc += cp.exp(big) * one
         wt += one
+    # each rank stitched its own frames; proj is replicated, so all start equal
+    acc = cp.asarray(cl.cl_mpi.comm.allreduce(acc.get()))
+    wt = cp.asarray(cl.cl_mpi.comm.allreduce(wt.get()))
     # .real, not .astype: acc is complex and astype would drop the
     # imaginary part silently (ComplexWarning)
     rdata = cp.where(wt > 0.05, acc / cp.maximum(wt, 1e-3), 1.0).real
@@ -100,7 +104,8 @@ def main():
         focustodetectordistance=FOCUS_DET, z1=Z1,
         ntheta=a.npos,            # RecNFP calls the scan axis ntheta
         nz=a.n, n=a.n, nzobj=nobj, nobj=nobj,
-        rho=[1, 2, 0.1], niter=a.niter, nchunk=a.nchunk,
+        rho=[float(r) for r in a.rho.split(',')], niter=a.niter, nchunk=a.nchunk,
+        lam_prbfit=1 / a.npos,    # the flat weighs like one frame
         checkpoint_step=max(a.niter // 4, 1), error_step=max(a.niter // 8, 1),
         start_iter=0, psf_sigma=0.0, shift_type='fft',
         path_out=a.out, comm=comm))
@@ -110,27 +115,28 @@ def main():
     cl.vars['prb'][:] = cp.asarray(prb_gt)
     cl.vars['pos'][:] = cp.asarray(pos_gt[cl.st_theta:cl.end_theta])
     cl.gen_data(cl.vars, cl.data)
+    cl.cl_prb_term.gen_ref(cl.vars['prb'], cl.ref)   # the flat: probe, no sample
 
     # inverse: the Paganin start a real scan can build from its own flat
     # field, a flat probe, and a wrong position guess
     pos0 = pos_gt + pos_err
     if a.paganin > 0:
-        u = cl.cl_prop.D(cp.asarray(prb_gt)[None], 0)
-        ref = (cp.abs(u) ** 2)[0]          # the measured flat: probe, no sample
-        cl.vars['proj'][:] = paganin_projection(cl, cl.data, ref, pos0, nobj,
-                                                a.paganin)
+        cl.vars['proj'][:] = paganin_projection(cl, cl.data[0], cl.ref[0],
+                                                pos0[cl.st_theta:cl.end_theta], nobj, a.paganin)
     else:
         cl.vars['proj'][:] = 0
     cl.vars['prb'][:] = 1
     cl.vars['pos'][:] = cp.asarray(pos0[cl.st_theta:cl.end_theta])
     cl.BH()
 
-    err = float(cp.abs(cl.vars['pos'] - cp.asarray(
+    err = float(cp.abs(cl.vars['pos'][0] - cp.asarray(
         pos_gt[cl.st_theta:cl.end_theta])).mean())
     err = comm.allreduce(err, op=MPI.SUM) / comm.Get_size()
+    proj = cp.asnumpy(cl.vars['proj'].real)
+    corr = np.corrcoef(proj.ravel(), proj_gt.real.ravel())[0, 1]
     if rank == 0:
         logger.info(f'position error {err:.4f} px (started at '
-                    f'{np.abs(pos_err).mean():.4f})')
+                    f'{np.abs(pos_err).mean():.4f}), proj corr {corr:.3f}')
         logger.info(f'wrote {os.path.abspath(a.out)}')
 
 

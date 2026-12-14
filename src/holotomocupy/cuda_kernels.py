@@ -1047,3 +1047,369 @@ void __global__ dsmadj(float2* f,
 )
 
 
+
+
+# ---------------------------------------------------------------- laminography
+# L = F2^-1 G2 G1 (lamino.py).  Every kernel computes sample frequencies with
+# _rn intrinsics (no FMA contraction), so the gathers and their adjoints pick
+# the same stencils and L stays the exact adjoint of L^H.
+lamino_module = cp.RawModule(code=r"""
+#define PI_F 3.14159265358979f
+
+__device__ __forceinline__ float lam_kv(int i, int deth)
+{
+    return __fdiv_rn((float)(i - deth / 2), (float)deth);
+}
+
+// (kx, ky) of detector bin (i, j) at angle (ct, st) = (cos, sin) theta.
+__device__ __forceinline__ void lam_kxy(float ct, float st, float cphi, int i, int j,
+                                        int deth, int detw, float *kx, float *ky)
+{
+    float ku  = __fdiv_rn((float)(j - detw / 2), (float)detw);
+    float kvc = __fmul_rn(lam_kv(i, deth), cphi);
+    *kx = __fadd_rn(__fmul_rn(ku, ct), __fmul_rn(kvc, st));
+    *ky = __fsub_rn(__fmul_rn(kvc, ct), __fmul_rn(ku, st));
+}
+
+// ---- G1: 1-D USFFT along z, (n0, ncol) -> (deth, ncol); fde is (2 n0, ld)
+
+extern "C" __global__ void deapod1d(float2 *fde, float2 *f, int n0, int ncol, int ld,
+                                    int ldf, float mu, int adj)
+{
+    int col = blockIdx.x * blockDim.x + threadIdx.x;
+    int a   = blockIdx.y * blockDim.y + threadIdx.y;
+    if (col >= ncol || a >= 2 * n0) return;
+    int z = a - n0 / 2;
+    bool in = (z >= 0 && z < n0);
+    if (adj && !in) return;
+    float2 v = make_float2(0.f, 0.f);
+    float p = (float)(a - n0);
+    float s = __expf(mu * p * p) * ((a & 1) ? -1.f : 1.f);
+    if (adj) {
+        v = fde[(size_t)a * ld + col];
+        f[(size_t)z * ldf + col] = make_float2(v.x * s, v.y * s);
+    } else {
+        if (in) { v = f[(size_t)z * ldf + col]; v.x *= s; v.y *= s; }
+        fde[(size_t)a * ld + col] = v;
+    }
+}
+
+extern "C" __global__ void gather1d(float2 *g, const float2 *fde, int n0, int ncol, int ld,
+                                    int ldg, int deth, float sphi, int m, float mu, float scale)
+{
+    int col = blockIdx.x * blockDim.x + threadIdx.x;
+    int i   = blockIdx.y * blockDim.y + threadIdx.y;
+    if (col >= ncol || i >= deth) return;
+    const int twon = 2 * n0;
+    const float c = -PI_F * PI_F / mu;
+    float kz = __fmul_rn(lam_kv(i, deth), sphi);
+    int base = (int)floorf(__fmul_rn((float)twon, kz)) - m;
+    float2 acc = make_float2(0.f, 0.f);
+    for (int q = 0; q <= 2 * m; q++) {
+        int ell = base + q;
+        float w = __fsub_rn(__fdiv_rn((float)ell, (float)twon), kz);
+        float wt = __expf(c * w * w);
+        int b = n0 + ell;
+        b += (b < 0) ? twon : 0;
+        b -= (b >= twon) ? twon : 0;
+        if (b & 1) wt = -wt;                       // post-FFT centring sign
+        float2 v = fde[(size_t)b * ld + col];
+        acc.x += wt * v.x;
+        acc.y += wt * v.y;
+    }
+    g[(size_t)i * ldg + col] = make_float2(acc.x * scale, acc.y * scale);
+}
+
+// Adjoint of gather1d written as a gather over the samples whose stencil
+// covers cell b: no atomics, kz is monotone in i.
+extern "C" __global__ void gather1d_adj(float2 *fde, const float2 *g, int n0, int ncol, int ld,
+                                        int ldg, int deth, float sphi, int m, float mu, float scale)
+{
+    int col = blockIdx.x * blockDim.x + threadIdx.x;
+    int b   = blockIdx.y * blockDim.y + threadIdx.y;
+    if (col >= ncol || b >= 2 * n0) return;
+    const int twon = 2 * n0;
+    const float c = -PI_F * PI_F / mu;
+    float2 acc = make_float2(0.f, 0.f);
+    for (int q = -1; q <= 1; q++) {
+        int ell = b - n0 + q * twon;
+        double lo = (double)(ell - m - 1) / (twon * (double)sphi);
+        double hi = (double)(ell + m + 1) / (twon * (double)sphi);
+        int i0 = max(0, (int)floor(lo * deth + deth / 2) - 1);
+        int i1 = min(deth - 1, (int)ceil(hi * deth + deth / 2) + 1);
+        for (int i = i0; i <= i1; i++) {
+            float kz = __fmul_rn(lam_kv(i, deth), sphi);
+            int base = (int)floorf(__fmul_rn((float)twon, kz)) - m;
+            if (ell < base || ell > base + 2 * m) continue;
+            float w = __fsub_rn(__fdiv_rn((float)ell, (float)twon), kz);
+            float wt = __expf(c * w * w);
+            float2 v = g[(size_t)i * ldg + col];
+            acc.x += wt * v.x;
+            acc.y += wt * v.y;
+        }
+    }
+    float s = (b & 1) ? -scale : scale;
+    fde[(size_t)b * ld + col] = make_float2(acc.x * s, acc.y * s);
+}
+
+// ---- G2: 2-D USFFT per detector row, (nr, n1, n2) -> (ntheta, nr, detw);
+// fde is (nr, 2 n1, 2 n2), mask (n1, n2) or null
+
+extern "C" __global__ void deapod2d(float2 *fde, float2 *f, const float *mask,
+                                    int n1, int n2, int nr, float mu1, float mu2, int adj)
+{
+    int a2 = blockIdx.x * blockDim.x + threadIdx.x;
+    int a1 = blockIdx.y * blockDim.y + threadIdx.y;
+    int r  = blockIdx.z;
+    if (a2 >= 2 * n2 || a1 >= 2 * n1 || r >= nr) return;
+    int y = a1 - n1 / 2, x = a2 - n2 / 2;
+    bool in = (y >= 0 && y < n1 && x >= 0 && x < n2);
+    if (adj && !in) return;
+    size_t gi = ((size_t)r * 2 * n1 + a1) * 2 * n2 + a2;
+    float2 v = make_float2(0.f, 0.f);
+    float s = 0.f;
+    if (in) {
+        float p1 = (float)(a1 - n1), p2 = (float)(a2 - n2);
+        s = __expf(mu1 * p1 * p1 + mu2 * p2 * p2) * (((a1 + a2) & 1) ? -1.f : 1.f);
+        if (mask) s *= mask[y * n2 + x];
+    }
+    size_t fi = ((size_t)r * n1 + y) * n2 + x;
+    if (adj) {
+        v = fde[gi];
+        f[fi] = make_float2(v.x * s, v.y * s);
+    } else {
+        if (in) { v = f[fi]; v.x *= s; v.y *= s; }
+        fde[gi] = v;
+    }
+}
+
+// Detector-plane factor of bin (t, i, j): centring phase, both conventions'
+// half-pixel origins, and the pre-IFFT checkerboard of the detector FFT.
+__device__ __forceinline__ float2 lam_phase(float kx, float ky, float kz, int i, int j,
+                                            int deth, int detw)
+{
+    float ku = __fdiv_rn((float)(j - detw / 2), (float)detw);
+    float a  = kx + ky + kz - ku - lam_kv(i, deth);
+    float s, c;
+    sincospif(-a, &s, &c);
+    if ((i + j) & 1) { s = -s; c = -c; }
+    return make_float2(c, s);
+}
+
+extern "C" __global__ void gather2d(float2 *g, const float2 *fde, const float *cth,
+                                    const float *sth, const int *rows, int ntheta, int nr,
+                                    int ldr, int deth, int detw, int n1, int n2, float cphi, float sphi,
+                                    int m, float mu1, float mu2, float scale)
+{
+    int j = blockIdx.x * blockDim.x + threadIdx.x;
+    int t = blockIdx.y * blockDim.y + threadIdx.y;
+    int r = blockIdx.z;
+    if (j >= detw || t >= ntheta || r >= nr) return;
+    size_t gi = ((size_t)t * ldr + r) * detw + j;
+    const int i = rows[r];
+    float kx, ky;
+    lam_kxy(cth[t], sth[t], cphi, i, j, deth, detw, &kx, &ky);
+    if (kx < -0.5f || kx > 0.5f || ky < -0.5f || ky > 0.5f) {
+        g[gi] = make_float2(0.f, 0.f);
+        return;
+    }
+    const int tw1 = 2 * n1, tw2 = 2 * n2;
+    const float c1 = -PI_F * PI_F / mu1, c2 = -PI_F * PI_F / mu2;
+    const int bx = (int)floorf(__fmul_rn((float)tw2, kx)) - m;
+    const int by = (int)floorf(__fmul_rn((float)tw1, ky)) - m;
+    float ex[17];
+    int ix[17];
+    for (int q = 0; q <= 2 * m; q++) {
+        int ell = bx + q;
+        float w = __fsub_rn(__fdiv_rn((float)ell, (float)tw2), kx);
+        int a = n2 + ell;
+        a += (a < 0) ? tw2 : 0;
+        a -= (a >= tw2) ? tw2 : 0;
+        ex[q] = (a & 1) ? -__expf(c2 * w * w) : __expf(c2 * w * w);
+        ix[q] = a;
+    }
+    const float2 *fr = fde + (size_t)r * tw1 * tw2;
+    float2 acc = make_float2(0.f, 0.f);
+    for (int q1 = 0; q1 <= 2 * m; q1++) {
+        int ell = by + q1;
+        float w = __fsub_rn(__fdiv_rn((float)ell, (float)tw1), ky);
+        int a = n1 + ell;
+        a += (a < 0) ? tw1 : 0;
+        a -= (a >= tw1) ? tw1 : 0;
+        float ey = (a & 1) ? -__expf(c1 * w * w) : __expf(c1 * w * w);
+        const float2 *row = fr + (size_t)a * tw2;
+        float2 s = make_float2(0.f, 0.f);
+        for (int q = 0; q <= 2 * m; q++) {
+            float2 v = row[ix[q]];
+            s.x += ex[q] * v.x;
+            s.y += ex[q] * v.y;
+        }
+        acc.x += ey * s.x;
+        acc.y += ey * s.y;
+    }
+    float2 ph = lam_phase(kx, ky, __fmul_rn(lam_kv(i, deth), sphi), i, j, deth, detw);
+    g[gi] = make_float2(scale * (ph.x * acc.x - ph.y * acc.y),
+                        scale * (ph.x * acc.y + ph.y * acc.x));
+}
+
+// Adjoint of gather2d, without atomics.  One block per (32 x 32 tile of the
+// padded plane, detector row).  The samples of one angle lie on a line, so the
+// ones whose stencil meets the tile are an interval of j, found analytically
+// (each lane does one angle).  A warp then takes the samples one at a time,
+// its lanes spreading the (2m+1)^2 taps -- distinct cells, so plain adds into
+// the warp's own copy of the tile are race-free; the copies are summed at the
+// end and the block writes its tile.  One warp per block and an unpadded
+// tile measured fastest (occupancy beats bank conflicts; README).
+#define LTS 32
+#define LNW 1
+#define LW 9                       // 2m+1: m = 4 at accuracy 1e-3, for every n
+#define LST LTS
+extern "C" __global__ void __launch_bounds__(LNW * 32)
+scatter2d(float2 *fde, const float2 *g, const float *cth, const float *sth, const int *rows,
+          int ntheta, int nr, int ldr, int deth, int detw, int n1, int n2, float cphi,
+          float sphi, int m, float mu1, float mu2, float scale, int tb, int ntx)
+{
+    __shared__ float2 acc[LNW][LTS][LST];
+    const int r = blockIdx.y;
+    const int A2 = (blockIdx.x % ntx) * tb, A1 = (blockIdx.x / ntx) * tb;
+    const int tw1 = 2 * n1, tw2 = 2 * n2, w = LW;
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    float2 *a0 = &acc[warp][0][0];
+    for (int k = lane; k < LTS * LST; k += 32) a0[k] = make_float2(0.f, 0.f);
+    __syncwarp();
+
+    const float c1 = -PI_F * PI_F / mu1, c2 = -PI_F * PI_F / mu2;
+    const int i = rows[r];
+    const float kv = lam_kv(i, deth);
+    const float kz = __fmul_rn(kv, sphi);
+    const double kvc = (double)__fmul_rn(kv, cphi);
+    // tiles within a stencil of the plane's edge also see wrapped samples
+    const int e2 = (A2 < m + 1 || A2 + tb > tw2 - m - 1) ? 1 : 0;
+    const int e1 = (A1 < m + 1 || A1 + tb > tw1 - m - 1) ? 1 : 0;
+
+    for (int t0 = warp * 32; t0 < ntheta; t0 += LNW * 32) {
+        const int tl = t0 + lane;
+        const float ctl = tl < ntheta ? cth[tl] : 1.f, stl = tl < ntheta ? sth[tl] : 0.f;
+        for (int qy = -e1; qy <= e1; qy++)
+        for (int qx = -e2; qx <= e2; qx++) {
+            const int L2 = A2 - n2 + qx * tw2, L1 = A1 - n1 + qy * tw1;
+            // this lane's angle: ku interval where floor(2n k) may reach the
+            // tile, in double and widened; every sample is re-checked exactly
+            int j0 = 0, j1 = -1;
+            if (tl < ntheta) {
+                const double d = 1e-5;
+                double xa = (double)(L2 - m) / tw2 - d, xb = (double)(L2 + tb + m) / tw2 + d;
+                double ya = (double)(L1 - m) / tw1 - d, yb = (double)(L1 + tb + m) / tw1 + d;
+                double ox = kvc * stl, oy = kvc * ctl, lo = -1e30, hi = 1e30;
+                bool ok = true;
+                if (fabs((double)ctl) > 1e-12) {
+                    double u0 = (xa - ox) / ctl, u1 = (xb - ox) / ctl;
+                    lo = fmax(lo, fmin(u0, u1)); hi = fmin(hi, fmax(u0, u1));
+                } else ok = ok && ox >= xa && ox <= xb;
+                if (fabs((double)stl) > 1e-12) {
+                    double u0 = (oy - ya) / stl, u1 = (oy - yb) / stl;
+                    lo = fmax(lo, fmin(u0, u1)); hi = fmin(hi, fmax(u0, u1));
+                } else ok = ok && oy >= ya && oy <= yb;
+                if (ok && lo <= hi) {
+                    j0 = max(0, (int)floor(lo * detw + detw / 2) - 1);
+                    j1 = min(detw - 1, (int)ceil(hi * detw + detw / 2) + 1);
+                }
+            }
+            unsigned todo = __ballot_sync(0xffffffffu, j0 <= j1);
+            while (todo) {
+                const int src = __ffs(todo) - 1;
+                todo &= todo - 1;
+                const int t = t0 + src;
+                const float ct = __shfl_sync(0xffffffffu, ctl, src);
+                const float st = __shfl_sync(0xffffffffu, stl, src);
+                const int ja = __shfl_sync(0xffffffffu, j0, src);
+                const int jb = __shfl_sync(0xffffffffu, j1, src);
+                // 32 consecutive samples prepared by the lanes at once, then
+                // spread one at a time by the whole warp
+                for (int jj = ja; jj <= jb; jj += 32) {
+                    const int j = jj + lane;
+                    float kx = 0.f, ky = 0.f, vx = 0.f, vy = 0.f;
+                    int bx = 0, by = 0;
+                    bool ok = j <= jb;
+                    if (ok) {
+                        lam_kxy(ct, st, cphi, i, j, deth, detw, &kx, &ky);
+                        ok = !(kx < -0.5f || kx > 0.5f || ky < -0.5f || ky > 0.5f);
+                    }
+                    if (ok) {
+                        bx = (int)floorf(__fmul_rn((float)tw2, kx)) - m;
+                        by = (int)floorf(__fmul_rn((float)tw1, ky)) - m;
+                        ok = !(bx + 2 * m < L2 || bx > L2 + tb - 1 ||
+                               by + 2 * m < L1 || by > L1 + tb - 1);
+                    }
+                    if (ok) {
+                        float2 ph = lam_phase(kx, ky, kz, i, j, deth, detw);
+                        float2 v = g[((size_t)t * ldr + r) * detw + j];
+                        vx = scale * (ph.x * v.x + ph.y * v.y);           // conj(phase) * v
+                        vy = scale * (ph.x * v.y - ph.y * v.x);
+                    }
+                    unsigned live = __ballot_sync(0xffffffffu, ok);
+                    while (live) {
+                        const int sl = __ffs(live) - 1;
+                        live &= live - 1;
+                        const float skx = __shfl_sync(0xffffffffu, kx, sl);
+                        const float sky = __shfl_sync(0xffffffffu, ky, sl);
+                        const int sbx = __shfl_sync(0xffffffffu, bx, sl);
+                        const int sby = __shfl_sync(0xffffffffu, by, sl);
+                        const float svx = __shfl_sync(0xffffffffu, vx, sl);
+                        const float svy = __shfl_sync(0xffffffffu, vy, sl);
+                        // lanes 0..2m: x weights, lanes 2m+1..4m+1: y weights
+                        float e = 0.f;
+                        if (lane < 2 * w) {
+                            const bool isx = lane < w;
+                            const int ell = isx ? sbx + lane : sby + lane - w;
+                            const float wv = isx ? __fsub_rn(__fdiv_rn((float)ell, (float)tw2), skx)
+                                                 : __fsub_rn(__fdiv_rn((float)ell, (float)tw1), sky);
+                            e = __expf((isx ? c2 : c1) * wv * wv);
+                            if (((isx ? n2 : n1) + ell) & 1) e = -e;
+                        }
+                        #pragma unroll
+                        for (int k0 = 0; k0 < LW * LW; k0 += 32) {
+                            const int k = k0 + lane, qy = k / LW, qx = k - qy * LW;
+                            const float ex = __shfl_sync(0xffffffffu, e, qx);
+                            const float ey = __shfl_sync(0xffffffffu, e, (LW + qy) & 31);
+                            const int ly = sby + qy - L1, lx = sbx + qx - L2;
+                            if (k < LW * LW && ly >= 0 && ly < tb && lx >= 0 && lx < tb) {
+                                const float wt = ex * ey;
+                                const int o = ly * LST + lx;
+                                float2 c = a0[o];
+                                c.x += wt * svx;
+                                c.y += wt * svy;
+                                a0[o] = c;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    __syncthreads();
+    float2 *fr = fde + (size_t)r * tw1 * tw2;
+    for (int k = threadIdx.x; k < tb * tb; k += blockDim.x) {
+        const int sy = k / tb, sx = k - sy * tb, a1i = A1 + sy, a2i = A2 + sx;
+        if (a1i >= tw1 || a2i >= tw2) continue;
+        const int o = sy * LST + sx;
+        float re = 0.f, im = 0.f;
+        for (int q = 0; q < LNW; q++) { re += acc[q][0][o].x; im += acc[q][0][o].y; }
+        fr[(size_t)a1i * tw2 + a2i] = make_float2(re, im);
+    }
+}
+
+// ---- F2: centred detector FFT; out = scale * (-1)^(i+j) * in
+extern "C" __global__ void checker(float2 *out, const float2 *in, int nt, int deth, int detw,
+                                   float scale)
+{
+    int j = blockIdx.x * blockDim.x + threadIdx.x;
+    int i = blockIdx.y * blockDim.y + threadIdx.y;
+    int t = blockIdx.z;
+    if (j >= detw || i >= deth || t >= nt) return;
+    size_t k = ((size_t)t * deth + i) * detw + j;
+    float s = ((i + j) & 1) ? -scale : scale;
+    float2 v = in[k];
+    out[k] = make_float2(v.x * s, v.y * s);
+}
+""")

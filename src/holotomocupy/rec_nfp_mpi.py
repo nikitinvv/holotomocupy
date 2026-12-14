@@ -5,7 +5,6 @@ import time
 import tifffile
 import warnings
 import pandas as pd
-import nvtx
 import cupy.fft
 
 from .propagation import Propagation
@@ -13,12 +12,12 @@ from .shift import Shift
 from .shift_fft import ShiftFFT
 from .chunking import Chunking
 from .utils import (make_pinned, mshow, mshow_polar, mshow_pos,
-                    reprod, timer, write_tiff, log_params, apply_args)
+                    timer, write_tiff, log_params, apply_args, reprod)
 from .mpi_functions import MPIClass
 from . import rho_search
 from . import data_mask
 from .extra_terms import PrbfitTerm, Laplacian2DTerm
-from .solver_core import CascadeLevels, BHBase, cg_beta, cg_alpha
+from .solver_core import CascadeLevels, BHBase
 from .data_check import report_data
 from .logger_config import logger
 
@@ -28,20 +27,17 @@ cupy.fft.config.get_plan_cache().set_size(0)  # dont waste GPU memory
 
 
 class RecNFP(CascadeLevels, BHBase):
-    """Near-field ptychography reconstruction (MPI-parallel over theta).
+    """Near-field ptychography reconstruction (MPI-parallel over frames).
 
-    Forward model:
-        x0 = F1(F2(F3(prb, proj, pos)))
-           = D( prb * exp(i * S_pos(proj)) )
-
-    Variables: prb (nz×n, complex), proj (nzobj×nobj, complex), pos (ntheta×2)
-    Parallelisation: theta distributed across MPI ranks; prb/proj replicated.
+    Forward model:  d = K| D( prb * exp(i S_pos(proj)) ) |^2
+    Variables (order of rho): proj (nzobj x nobj), prb (1 x nprb x nprb), pos
+    (1 x frames x 2); the leading axis is the one distance, as in Rec.
+    Frames are distributed across ranks; prb/proj replicated.
     """
 
-    # Variables driven by the BH loop. A subclass with extra variables can
-    # override this and inherit BH unchanged.
-    _var_names = ("prb", "proj", "pos")
-    _dist_idx = 0       # one propagation distance
+    _var_names  = ('proj', 'prb', 'pos')
+    _replicated = ('prb', 'proj')   # identical on every rank: rank 0 alone adds them to global sums
+    _dist_idx   = 0                 # one propagation distance
 
     def __init__(self, args):
 
@@ -49,17 +45,14 @@ class RecNFP(CascadeLevels, BHBase):
                    rho_estimate_niter=16, rho_trial_error_step=-1,
                    mask_oob=True, mask_oob_margin=2.0, detector_mask=None,
                    pos_start_iter=0,
-                   lam_prbfit=0.0, nprb=0, lam_laplacian=0.0, fused=True)
+                   lam_prbfit=0.0, nprb=0, lam_laplacian=0.0, fused=True,
+                   model='intensity', psf_sigma=0.0, check_approx=False)
 
         # Probe window nprb >= n (0 = the original model); the object grid must
         # hold it plus the shifts.
         self._check_nprb(self.nzobj, self.nobj)
 
-        # cascade: F0 ◦ F1 ◦ F2 ◦ F3
-        self.F      = [self.F0,      self.F1,      self.F2,      self.F3]
-        self.gF     = [self.gF0,     self.gF1,     self.gF2,     self.gF3]
-        self.dF     = [self.dF0,     self.dF1,     self.dF2,     self.dF3]
-        self.d2F_dF = [self.d2F_dF0, self.d2F_dF1, self.d2F_dF2, self.d2F_dF3]
+        self._set_cascade()
 
         multiplier   = 4
         float_item   = np.dtype("float32").itemsize
@@ -74,6 +67,10 @@ class RecNFP(CascadeLevels, BHBase):
         self.rank         = self.cl_mpi.rank
         self.st_theta     = self.cl_mpi.st_theta
         self.end_theta    = self.cl_mpi.end_theta
+        # gpu_batch treats any array with shape[0] == local_ntheta as chunked
+        if self.local_ntheta in (1, 3, self.nzobj):
+            raise ValueError(f"local_ntheta={self.local_ntheta} would chunk proj "
+                             f"(nzobj={self.nzobj}) or an accumulator; use another rank count")
 
         if self.rank == 0 and hasattr(self, 'path_out') and self.path_out:
             os.makedirs(os.path.join(self.path_out, 'checkpoints_tiff'), exist_ok=True)
@@ -90,13 +87,9 @@ class RecNFP(CascadeLevels, BHBase):
             distance=distance, voxelsize=voxelsize,
             fresnel_number=voxelsize**2 / (wavelength * distance))
 
-        self.rho_sq = {
-            'proj': args.rho[0]**2,
-            'prb':  args.rho[1]**2,
-            'pos':  args.rho[2]**2,
-        }
+        self._set_rho(args.rho)
 
-        self._init_misfit(args)
+        self._init_misfit()
 
         self.cl_chunking = Chunking(nbytes, self.nchunk)
         self.cl_prop     = Propagation(self.nprb, self.nprb, self.nchunk, 1, wavelength, voxelsize,
@@ -135,6 +128,7 @@ class RecNFP(CascadeLevels, BHBase):
         self.gpu_batch    = self.cl_chunking.gpu_batch
         self.redot_batch  = self.cl_chunking.redot_batch
         self.linear_batch = self.cl_chunking.linear_batch
+        self.linear_redot_batch = self.cl_chunking.linear_redot_batch
         self.mulc_batch   = self.cl_chunking.mulc_batch
         self.allreduce    = self.cl_mpi.allreduce
         self.allreduce2   = self.cl_mpi.allreduce2
@@ -152,22 +146,22 @@ class RecNFP(CascadeLevels, BHBase):
 
     def alloc_arrays(self):
         self.vars = {
-            'prb':  cp.empty([self.nprb, self.nprb],   dtype='complex64'),
-            'proj': cp.zeros([self.nzobj, self.nobj],  dtype='complex64'),
-            'pos':  cp.zeros([self.local_ntheta, 2],   dtype='float32'),
+            'prb':  cp.empty([1, self.nprb, self.nprb],   dtype='complex64'),
+            'proj': cp.zeros([self.nzobj, self.nobj],     dtype='complex64'),
+            'pos':  cp.zeros([1, self.local_ntheta, 2],   dtype='float32'),
         }
-        self.data = make_pinned([self.local_ntheta, self.nz, self.n], dtype='float32')
+        self.data = make_pinned([1, self.local_ntheta, self.nz, self.n], dtype='float32')
         # Out-of-grid detector mask, filled in precalc: [..., :nz]
         # are the row factors, [..., nz:] the column factors, weight = their
         # outer product.  All ones until then.
         self.mask_1d, self.mask_box = data_mask.alloc(
             1, self.local_ntheta, self.nz, self.n)
-        self._clear_mask()
+        self._set_mask()
         self.grads, self.etas = {}, {}
         for ge in self.grads, self.etas:
-            ge['prb']  = cp.zeros([self.nprb, self.nprb],  dtype='complex64')
-            ge['proj'] = cp.zeros([self.nzobj, self.nobj], dtype='complex64')
-            ge['pos']  = cp.zeros([self.local_ntheta, 2],  dtype='float32')
+            ge['prb']  = cp.zeros([1, self.nprb, self.nprb],  dtype='complex64')
+            ge['proj'] = cp.zeros([self.nzobj, self.nobj],    dtype='complex64')
+            ge['pos']  = cp.zeros([1, self.local_ntheta, 2],  dtype='float32')
 
     def BH(self, writer=None):
         vars  = self.vars
@@ -175,7 +169,7 @@ class RecNFP(CascadeLevels, BHBase):
         etas  = self.etas
 
         if getattr(self, 'inspect_data', True):
-            report_data(self.data, self.cl_mpi.comm,
+            report_data(self.data[0], self.cl_mpi.comm,
                         getattr(self, 'data_outlier_k', 5.0),
                         getattr(self, 'data_pixel_k', 8.0))
 
@@ -184,10 +178,9 @@ class RecNFP(CascadeLevels, BHBase):
 
         # rho[prb] = rho[pos] = 0 leaves nothing to search (proj is the reference)
         if self.estimate_rho and (self.rho_sq['prb'] > 0 or self.rho_sq['pos'] > 0):
-            rho_search.estimate_rho(
-                self, vars, grads, etas, ('proj', 'prb', 'pos'),
-                lambda: self.min(vars['prb'], vars['proj'], vars['pos']),
-                ["iter", "err", "time"], self.rho_estimate_niter)
+            rho_search.estimate_rho(self, vars, grads, etas, self._var_names,
+                                    lambda: self.min(vars), ["iter", "err", "time"],
+                                    self.rho_estimate_niter)
 
         self.iterate(vars, grads, etas, writer)
         return vars
@@ -198,237 +191,127 @@ class RecNFP(CascadeLevels, BHBase):
         object grid (see data_mask)."""
         self.pos_init = vars['pos'].copy()
         data_mask.setup(self, np.ones((1, self.local_ntheta, 2)),
-                        vars['pos'][None], self.nobj)
+                        vars['pos'], self.nobj)
 
     def compute_gradient(self, vars, grads):
-        """Gradients + per-variable rho_sq scaling (NFP variant: scaling lives in BH,
-        not inside gF cascade, unlike rec_mpi.py)."""
-        with nvtx.annotate("gradients"):
-            self.gradients(vars, grads)
-        for v in self._var_names:
-            self.mulc_batch(grads[v], grads[v], self.rho_sq[v])
+        self.gradients(vars, grads)
 
     def hessian3(self, vars, grads, etas):
-        """{B(g,g), B(g,e), B(e,e)} from ONE cascade sweep.
-
-        The three bilinear forms the step needs, instead of three separate
-        `hessian` calls.  The x-chain -- which streams the data and the three
-        proj/prb chunks and is essentially all of the cost -- is advanced once
-        and shared.  The probe-fit term (lam_prbfit) is added on rank 0.
-        """
-        hgg, hge, hee = self.hessian_cascade3(vars, grads, etas)
+        """{B(g,g), B(g,e), B(e,e)} from one cascade sweep, plus the
+        replicated probe-fit and Laplacian terms on rank 0."""
+        hgg, hge, hee = self.hessian3_local(vars, grads, etas)
         if self.rank == 0 and hasattr(self, 'cl_prb_term'):   # prb is replicated
             pgg, pge, pee = self.cl_prb_term.hessian3(
-                vars['prb'][None], grads['prb'][None], etas['prb'][None])
+                vars['prb'], grads['prb'], etas['prb'])
             hgg, hge, hee = hgg + float(pgg), hge + float(pge), hee + float(pee)
         if self.rank == 0 and hasattr(self, 'cl_lap2d'):      # proj is replicated
             lgg, lge, lee = self.cl_lap2d.hessian3(vars['proj'], grads['proj'], etas['proj'])
             hgg, hge, hee = hgg + lgg, hge + lge, hee + lee
         return hgg, hge, hee
 
-    @timer
-    def hessian_cascade3(self, vars, grads, etas):
-        out = cp.zeros(3, dtype="float32")
-        # Chunking treats a non-proper output by its axis-0 length, so 3 must
-        # not be the chunk's theta count.
-        assert self.local_ntheta != 3, "local_ntheta==3 aliases the accumulator"
-
-        @self.gpu_batch(axis_out=0, axis_inp=0, nout=1)
-        def _hessian_cascade3(
-            self, out, d, m,
-            x2, g2, e2,   # pos  -- proper (theta-distributed)
-            x0, g0, e0,   # prb  -- non-proper gpu
-            x1, g1, e1,   # proj -- non-proper gpu
-        ):
-            self.cl_shift.coeff_cache_reset()
-            self._set_mask(m)
-            x = [x0, x1, x2]
-            g = [g0, g1, g2]
-            e = [e0, e1, e2]
-            # Passing the SAME list object on the diagonal forms keeps the
-            # `y is z` fast paths in d2F_dF1/d2F_dF3 alive.
-            wgg = [None, None, None]
-            wge = [None, None, None]
-            wee = [None, None, None]
-            for id in range(1, len(self.F))[::-1]:
-                # all three contractions before dF advances the chains: they
-                # must see the pre-update x, g, e
-                wgg = self.d2F_dF[id](x, g, g, wgg)
-                wge = self.d2F_dF[id](x, g, e, wge)
-                wee = self.d2F_dF[id](x, e, e, wee)
-                fx, gn = self.dF[id](x, g)
-                en = self.dF[id](x, e, return_x=False)
-                x, g, e = fx, gn, en
-            out[0:1] += self.d2F_dF[0](x, g, g, wgg, d)
-            out[1:2] += self.d2F_dF[0](x, g, e, wge, d)
-            out[2:3] += self.d2F_dF[0](x, e, e, wee, d)
-
-        _hessian_cascade3(
-            self, out, self.data, self.mask_1d[0],
-            vars["pos"],  grads["pos"],  etas["pos"],
-            vars["prb"],  grads["prb"],  etas["prb"],
-            vars["proj"], grads["proj"], etas["proj"],
-        )
-        self._clear_mask()
-        h = out.get()
-        return float(h[0]), float(h[1]), float(h[2])
-
-    def compute_step(self, vars, grads, etas, i):
-        """One CG step from a single sweep, as Rec.compute_step."""
-        Qgg, Bge, Qee = self.allreduce_scalars(*self.hessian3(vars, grads, etas))
-
-        beta = cg_beta(Bge, Qee, i == self.start_iter)
-
-        # etas <- beta*etas - grads, and the alpha numerator with it.  Must run
-        # AFTER the sweep: it overwrites the direction the sweep just read.
-        top = 0.0
-        for v in self._var_names:
-            self.linear_batch(etas[v], grads[v], beta, -1)
-            # rho 0 freezes v: its grad and eta are 0, so skip the 0/0
-            if self.rho_sq[v] == 0.0:
-                continue
-            if v == 'pos' or self.rank == 0:      # prb/proj are replicated
-                top -= self.redot_batch(grads[v], etas[v]) / self.rho_sq[v]
-        top, = self.allreduce_scalars(top)
-
-        alpha, bottom = cg_alpha(top, beta, Qgg, Bge, Qee, i)
-        return alpha, top, bottom
-
     def gradients(self, vars, grads):
-        self.gradients_cascade(vars, grads)
+        """Data-term gradient summed over ranks, plus the probe-fit and
+        Laplacian terms (replicated, so added after the allreduce)."""
+        self.gradient_local(vars, grads)
         grads['prb'][:]  = cp.array(self.allreduce(grads['prb'].get()))
         grads['proj'][:] = cp.array(self.allreduce(grads['proj'].get()))
         if hasattr(self, 'cl_prb_term'):
-            # replicated on every rank, so no allreduce; unscaled, because the
-            # caller multiplies by rho_sq afterwards
-            self.cl_prb_term.gradient(grads['prb'][None], vars['prb'][None], 1.0)
+            self.cl_prb_term.gradient(grads['prb'], vars['prb'], self.rho_sq['prb'])
         if hasattr(self, 'cl_lap2d'):
-            self.cl_lap2d.gradient(grads['proj'], vars['proj'])
+            self.cl_lap2d.gradient(grads['proj'], vars['proj'], self.rho_sq['proj'])
+
+    # ---- the sweeps over this rank's frames ----------------------------------
+    # One distance, one gpu_batch call: per chunk the detector mask, then the
+    # cascade with the one proj seen by every frame of the chunk.
+
+    def _proj_frames(self, proj, n):
+        """The one proj, as the shift's coefficients, for each of n frames: a
+        broadcast view, no copy; the fused ShiftFFT reads it as one image."""
+        p = self._coeff(proj)
+        return cp.broadcast_to(p[None], (n,) + p.shape)
+
+    def _chunk(self, mask):
+        self._set_mask(mask)
+        self._apply_F_cache = {}
+
+    def value_local(self, v):
+        """Data term summed over this rank's frames, for variables v."""
+        out = cp.zeros(1, dtype='float32')
+
+        @self.gpu_batch(axis_out=0, axis_inp=0, nout=1)
+        def _value(self, out, pos, data, mask, prb, proj):
+            self._chunk(mask)
+            y = self.apply_F_from([prb[0], self._proj_frames(proj, len(pos)), pos], 1)
+            out += self.F0(y, data)
+
+        _value(self, out, v['pos'][0], self.data[0], self.mask_1d[0], v['prb'], v['proj'])
+        self._set_mask()
+        return out[0]
 
     @timer
-    def gradients_cascade(self, vars, grads):
-        grads['prb'][:]  = 0
+    def gradient_local(self, v, grads):
+        """Data-term gradient into grads, each variable times its rho_sq; prb and
+        proj are summed over the frames, then the cubic prefilter's adjoint runs
+        once on the summed proj gradient (P is symmetric)."""
+        grads['prb'][:] = 0
         grads['proj'][:] = 0
 
         @self.gpu_batch(axis_out=0, axis_inp=0, nout=3)
-        def _gradients_cascade(self, gradpos, gradprb, gradproj, d, m, pos, prb, proj):
-            self.cl_shift.coeff_cache_reset()
-            self._set_mask(m)
-            x = [prb, proj, pos]
-            y = d
-            for id in range(len(self.gF)):
-                y = self.gF[id](x, y)
-            gradprb[:]  += y[0]
-            gradproj[:] += y[1]
-            gradpos[:]   = y[2]
+        def _grad(self, gpos, gprb, gproj, pos, data, mask, prb, proj):
+            self._chunk(mask)
+            y = self.gradient_chain([prb[0], self._proj_frames(proj, len(pos)), pos], data)
+            gprb[0] += y[0].sum(0) * self.rho_sq['prb']
+            gproj += y[1].sum(0) * self.rho_sq['proj']
+            gpos[:] = y[2] * self.rho_sq['pos']
 
-        _gradients_cascade(
-            self, grads['pos'], grads['prb'], grads['proj'],
-            self.data, self.mask_1d[0], vars['pos'], vars['prb'], vars['proj'],
-        )
-        self._clear_mask()
-
-    ####################### Cascade functions #######################
-    # Variables: x = [prb, proj, pos]
-    # F3: (prb, proj, pos) → (prb, S_pos(proj))
-    # F2: (prb, shifted_proj) → (prb, exp(i·shifted_proj))
-    # F1: (prb, exp_proj) → D(prb · exp_proj)
-    # F0: misfit g(K|·|², d), PSF-blurred (CascadeLevels in solver_core)
-    #################################################################
-
-    def apply_F_from(self, x, from_level):
-        """Apply F[from_level], F[from_level+1], ..., F[len(F)-1] inside-out, returning
-        the partial cascade value at level (from_level-1). Used by gF* methods that need
-        to fast-forward x through cascade levels above their own."""
-        for k in range(from_level, len(self.F))[::-1]:
-            x = self.F[k](x)
-        return x
-
-    ####### F3: (prb, proj, pos) → (prb, S_pos(proj))
-    # coeff(x32) is cached within a chunk, so callers MUST call
-    # cl_shift.coeff_cache_reset() at chunk boundaries: id(arr) is reused once
-    # an earlier array is GC'd.  m is cl_shift.unit_mag -- NFP never magnifies,
-    # and the owned buffer lets ShiftFFT skip its magnification device sync.
-
-    def _tiled_coeff(self, psi, n):
-        """Cached coeff(psi) as [n, ...] for the per-theta shift kernels: a broadcast view, no copy.  The
-        fused ShiftFFT reads it as one image; the other paths make it contiguous themselves."""
-        c = self.cl_shift.coeff_cached(psi)[None]
-        return cp.broadcast_to(c, (n,) + c.shape[1:])
-
-    def F3(self, x):
-        x31, x32, x33 = x
-        n = len(x33)
-        c = self._tiled_coeff(x32, n)
-        m = self.cl_shift.unit_mag(n)
-        return x31, self.cl_shift.curlySc(c, x33, m)
-
-    def dF3(self, x, y, return_x=True):
-        x31, x32, x33 = x
-        y31, y32, y33 = y
-        n  = len(x33)
-        c  = self._tiled_coeff(x32, n)
-        c1 = self._tiled_coeff(y32, n)
-        m = self.cl_shift.unit_mag(n)
-        y22 = self.cl_shift.dcurlySc(c, x33, m, c1, y33)
-        if return_x:
-            x22 = self.cl_shift.curlySc(c, x33, m)
-            return [x31, x22], [y31, y22]
-        return [y31, y22]
-
-    def d2F_dF3(self, x, y, z, w):
-        x31, x32, x33 = x
-        y31, y32, y33 = y
-        z31, z32, z33 = z
-        w31, w32, w33 = w
-        n  = len(x33)
-        c  = self._tiled_coeff(x32, n)
-        cy = self._tiled_coeff(y32, n)
-        cz = self._tiled_coeff(z32, n)
-        m = self.cl_shift.unit_mag(n)
-        # Coefficients passed CROSSED -- c_z against dr_y and c_y against
-        # dr_z -- because the fused kernel contracts each coefficient with the
-        # shift in its own slot.  See the slot-pairing note in
-        # Shift.d2curlySc; same as Rec.d2F_dF3 in rec_mpi.py.
-        y22 = self.cl_shift.d2curlySc(c, x33, m, cz, y33, cy, z33)
-        if w32 is not None:
-            cw = self._tiled_coeff(w32, n)
-            y22 = y22 + self.cl_shift.dcurlySc(c, x33, m, cw, w33)
-        return [w31, y22]
-
-    def gF3(self, x, y):
-        y21, y22 = y
-        x = self.apply_F_from(x, 4)
-        x31, x32, x33 = x
-        n = len(x33)
-        c = self._tiled_coeff(x32, n)
-        m = self.cl_shift.unit_mag(n)
-        Deltapsi, y33 = self.cl_shift.dcurlySadjc(c, x33, m, y22)
-        y32 = cp.zeros([self.nzobj, self.nobj], dtype='complex64')
-        y32[:] = cp.sum(Deltapsi, axis=0)
-        y32[:] = self.cl_shift.coeff(y32)
-        return [y21, y32, y33]
+        _grad(self, grads['pos'][0], grads['prb'], grads['proj'],
+              v['pos'][0], self.data[0], self.mask_1d[0], v['prb'], v['proj'])
+        self._set_mask()
+        if self.shift_type == 'cubic':
+            grads['proj'][:] = self.cl_shift.coeff(grads['proj'])
 
     @timer
-    def min(self, prb, proj, pos):
-        out = cp.zeros(1, dtype="float32")
+    def hessian3_local(self, v, g, e):
+        """{B(g,g), B(g,e), B(e,e)} of the data term from one sweep."""
+        out = cp.zeros(3, dtype='float32')
 
         @self.gpu_batch(axis_out=0, axis_inp=0, nout=1)
-        def _min(self, out, pos, data, m, prb, proj):
-            self.cl_shift.coeff_cache_reset()
-            self._set_mask(m)
-            x = [prb, proj, pos]
-            y = self.apply_F_from(x, 1)
-            out[:] += self.F0(y, data)
+        def _hess3(self, out, xpos, gpos, epos, data, mask,
+                   xprb, gprb, eprb, xproj, gproj, eproj):
+            self._chunk(mask)
+            n = len(xpos)
+            out += self.hessian_sweep([xprb[0], self._proj_frames(xproj, n), xpos],
+                                      [gprb[0], self._proj_frames(gproj, n), gpos],
+                                      [eprb[0], self._proj_frames(eproj, n), epos], data)
 
-        _min(self, out, pos, self.data, self.mask_1d[0], prb, proj)
-        self._clear_mask()
-        e = out[0]
+        _hess3(self, out, v['pos'][0], g['pos'][0], e['pos'][0], self.data[0],
+               self.mask_1d[0], v['prb'], g['prb'], e['prb'], v['proj'], g['proj'], e['proj'])
+        self._set_mask()
+        h = out.get()
+        return float(h[0]), float(h[1]), float(h[2])
+
+    def intensity(self, v, out):
+        """Model intensity K|psi|^2 of every local frame into out [1, ...].
+        Synthetic data has to carry the blur F0 applies, or every test against
+        it is vacuous."""
+        @self.gpu_batch(axis_out=0, axis_inp=0, nout=1)
+        def _fwd(self, out, pos, mask, prb, proj):
+            self._chunk(mask)
+            y = self.apply_F_from([prb[0], self._proj_frames(proj, len(pos)), pos], 1)
+            out[:] = self._blur(reprod(y, y))
+
+        _fwd(self, out[0], v['pos'][0], self.mask_1d[0], v['prb'], v['proj'])
+        self._set_mask()
+
+    @timer
+    def min(self, v):
+        """Value of the functional at the variables v (a dict like vars)."""
+        e = self.value_local(v)
         if self.rank == 0 and hasattr(self, 'cl_prb_term'):
-            e = e + self.cl_prb_term.energy_local(prb[None])
+            e = e + self.cl_prb_term.energy_local(v['prb'])
         if self.rank == 0 and hasattr(self, 'cl_lap2d'):
-            e = e + self.cl_lap2d.energy(cp.asarray(proj))
-        return float(self.allreduce(np.array([e.get()], dtype='float32'))[0])
+            e = e + self.cl_lap2d.energy(cp.asarray(v['proj']))
+        return float(self.allreduce(np.array([cp.asnumpy(e)], dtype='float32'))[0])
 
     def vis_debug(self, vars, i, writer=None):
         if not (i % self.checkpoint_step == 0 and self.checkpoint_step != -1):
@@ -446,22 +329,22 @@ class RecNFP(CascadeLevels, BHBase):
                 tiff_dir = os.path.join(self.path_out, 'checkpoints_tiff')
                 logger.info(f"Saving iter {i}: proj, prb to {tiff_dir}")
                 write_tiff(vars['proj'].real,     f'{tiff_dir}/proj{i:04}')
-                write_tiff(cp.angle(vars['prb']), f'{tiff_dir}/prb{i:04}')
-                np.save(f'{tiff_dir}/prb{i:04}.npy', vars['prb'].get())
+                write_tiff(cp.angle(vars['prb'][0]), f'{tiff_dir}/prb{i:04}')
+                np.save(f'{tiff_dir}/prb{i:04}.npy', vars['prb'][0].get())
             else:
                 mshow(vars['proj'].real, True)
-                mshow_polar(vars['prb'], True)
-                mshow_pos(vars['pos'] - self.pos_init, True)
+                mshow_polar(vars['prb'][0], True)
+                mshow_pos(vars['pos'][0] - self.pos_init[0], True)
 
     def error_debug(self, vars, i):
         """i=-1 is the initial-state call from BH (before the loop) and is always logged
         regardless of error_step."""
         if i != -1 and not (i % self.error_step == 0 and self.error_step != -1):
             return
-        err = self.min(vars['prb'], vars['proj'], vars['pos'])
+        err = self.min(vars)
 
         # Gather position errors from all ranks to rank 0
-        pos_err = (vars['pos'] - self.pos_init).get()   # [local_ntheta, 2]
+        pos_err = (vars['pos'][0] - self.pos_init[0]).get()   # [local_ntheta, 2]
         all_pos_err = self.cl_mpi.comm.gather(pos_err, root=0)
 
         if self.rank == 0:
@@ -483,10 +366,4 @@ class RecNFP(CascadeLevels, BHBase):
 
     def gen_data(self, vars, out):
         """Synthetic data: the intensity K|psi|^2 that F0 compares against."""
-        @self.gpu_batch(axis_out=0, axis_inp=0, nout=1)
-        def _gen_data(self, out, pos, prb, proj):
-            self.cl_shift.coeff_cache_reset()
-            x = [prb, proj, pos]
-            y = self.apply_F_from(x, 1)
-            out[:] = self._blur(reprod(y, y))
-        _gen_data(self, out, vars['pos'], vars['prb'], vars['proj'])
+        self.intensity(vars, out)

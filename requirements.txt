@@ -8,5 +8,4 @@ numpy
 scipy
 matplotlib
 tifffile
-nvtx
 dxchange

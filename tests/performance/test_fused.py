@@ -66,7 +66,7 @@ for mag in (1.0, 1.2145):
         compare('dcurlySc', lambda op: op.dcurlySc(o, r, m, o1, dr1), old, new)
         compare('d2curlySc', lambda op: op.d2curlySc(o, r, m, o1, dr1, o2, dr2), old, new)
         compare('dcurlySadjc', lambda op: op.dcurlySadjc(o, r, m, g), old, new)
-        if kind == 'per-image':                 # m refined (rho[tp] > 0): Rec only
+        if kind == 'per-image':                 # per-image m derivatives
             compare('dcurlySmc', lambda op: op.dcurlySmc(o, r, m, o1, dr1, dm1), old, new)
             compare('d2curlySmc', lambda op: op.d2curlySmc(o, r, m, o1, dr1, dm1, o2, dr2, dm2), old, new)
             compare('dcurlySadjmc', lambda op: op.dcurlySadjmc(o, r, m, g), old, new)

@@ -37,6 +37,7 @@ def parse():
     p.add_argument('--paganin', type=float, default=100.0,
                    help='delta/beta for the Paganin start (0 = start from zero)')
     p.add_argument('--nchunk', type=int, default=16, help='angles per GPU pass')
+    p.add_argument('--rho', default='1,0.05,0.1', help='step scales obj,prb,pos')
     p.add_argument('--out', default='./demo_out/rec', help='output directory')
     return p.parse_args()
 
@@ -63,7 +64,7 @@ def paganin_volume(cl, data, nobj, n, delta_beta):
     rank's z-slab).  Returns that slab, not the whole volume.
     """
     mags = cp.asarray(1.0 / cl.norm_magnifications, dtype='float32')
-    ref = cp.asarray(cl.ref) ** 2                  # cl.ref is an AMPLITUDE
+    ref = cp.asarray(cl.ref)                       # the flat, an intensity
     psi = np.empty((cl.local_ntheta, nobj, nobj), dtype='complex64')
     for i in range(cl.local_ntheta):
         big = cp.empty((cl.ndist, nobj, nobj), dtype='float32')
@@ -105,7 +106,8 @@ def main():
         energy=ENERGY, detector_pixelsize=PIXEL,
         focustodetectordistance=FOCUS_DET, z1=Z1[:a.ndist], theta=theta,
         ndist=a.ndist, ntheta=a.ntheta, nz=a.n, n=a.n, nzobj=nobj, nobj=nobj,
-        mask=0.9, lam_prbfit=2e-3, lam_laplacian=0, rho=[1, 0.05, 0.02, 0],
+        mask=0.9, lam_prbfit=2e-3, lam_laplacian=0,
+        rho=[float(r) for r in a.rho.split(',')],
         shift_type=SHIFT,
         niter=a.niter, nchunk=a.nchunk,
         checkpoint_step=max(a.niter // 4, 1), error_step=max(a.niter // 8, 1),
@@ -121,7 +123,7 @@ def main():
     cl.vars['prb'][:] = prb
     cl.vars['pos'][:] = pos[cl.st_theta:cl.end_theta].transpose(1, 0, 2)
     cl.gen_data(cl.vars, cl.data)
-    cl.cl_prb_term.gen_sqrt_ref(cl.vars['prb'], cl.ref)
+    cl.cl_prb_term.gen_ref(cl.vars['prb'], cl.ref)
 
     # inverse: the Paganin+FBP start a real run gets from step 5, a flat
     # probe, and positions off by pos_err
@@ -143,8 +145,13 @@ def main():
     e0 = np.abs(pos_err[cl.st_theta:cl.end_theta]).mean()
     e1 = comm.allreduce(float(e1), MPI.SUM) / comm.Get_size()
     e0 = comm.allreduce(float(e0), MPI.SUM) / comm.Get_size()
+    g, w = np.asarray(cl.vars['obj'].real), obj[cl.st_obj:cl.end_obj].real
+    num = comm.allreduce(float(np.sum((g - g.mean()) * (w - w.mean()))))
+    den = comm.allreduce(float(np.sqrt(np.sum((g - g.mean()) ** 2)
+                                       * np.sum((w - w.mean()) ** 2))))
     if rank == 0:
-        logger.info(f'position error {e1:.4f} px (started at {e0:.4f})')
+        logger.info(f'position error {e1:.4f} px (started at {e0:.4f}), '
+                    f'object corr {num / den:.3f} (per-slab means)')
 
     if rank == 0:
         logger.info(f'wrote {os.path.abspath(a.out)}  '

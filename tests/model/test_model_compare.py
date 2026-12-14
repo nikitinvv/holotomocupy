@@ -9,7 +9,7 @@ tests/psf/test_f0_derivatives.py checks that both models' derivatives are
 right, and tests/psf/test_psf_e2e.py re-runs the PSF checks under either.
 Neither answers the question this file is for: given the choice, which one
 should a run use, what does it cost, and what decides it?  The knob is a NOISE
-model (config.py's _parse_model carries the derivation) --
+model (config.py's _solver_knobs carries the derivation) --
 
     intensity   F0 = 1/N sum W (K|psi|^2       - d      )^2
     amplitude   F0 = 1/N sum W (sqrt(K|psi|^2) - sqrt(d))^2
@@ -34,7 +34,7 @@ is not even the same unit -- section 3 measures the factor at a common object
 (~5x here) and shows that it is not a conversion rate either.  To
 keep the referee about the misfit and nothing else:
 
-  * prb and pos are FROZEN AT THE TRUTH (rho = [1, 0, 0, 0]).  With one active
+  * prb and pos are FROZEN AT THE TRUTH (rho = [1, 0, 0]).  With one active
     variable rho cancels out of the exact line search, so the two arms cannot
     differ through their step sizes, and the object is then uniquely determined
     -- no obj/prb gauge factor to quotient out before comparing to the truth.
@@ -142,8 +142,8 @@ def make_args(model, niter, **kw):
     a = SimpleNamespace(
         nz=nz, n=n, nzobj=nzobj, nobj=nobj,
         ntheta=ntheta, ndist=ndist, nchunk=nchunk, niter=niter, start_iter=0,
-        # obj only: prb/pos/tp frozen, so rho drops out of the line search
-        rho=[1, 0, 0, 0], lam_prbfit=0, lam_laplacian=0,
+        # obj only: prb/pos frozen, so rho drops out of the line search
+        rho=[1, 0, 0], lam_prbfit=0, lam_laplacian=0,
         checkpoint_step=-1, error_step=1, vis_step=-1, check_approx=False,
         energy=energy, focustodetectordistance=focustodetectordistance,
         z1=z1, detector_pixelsize=detector_pixelsize, theta=theta,
@@ -317,10 +317,9 @@ print("\n1. noiseless: same minimiser, and how fast each one reaches it")
 # be much weaker evidence for the same statement.
 def set_proj(cl):
     """proj = R(obj / norm_const), the normalisation gen_data uses."""
-    cl.setup_shrink(cl.vars)
+    cl.setup_shrink()
     cl.vars['obj'] /= cl.norm_const
-    cl.fwd_tomo(cl.vars['obj'], out=cl.proj_tmp)
-    cl.redist(cl.proj_tmp, cl.vars['proj'])
+    cl.cl_tomo.fwd(cl.vars['obj'], cl.vars['proj'])
     cl.vars['obj'] *= cl.norm_const
 
 
@@ -330,8 +329,7 @@ def misfit_at(model, data, obj):
     cl.data[:] = data
     cl.vars['obj'][:], cl.vars['prb'][:], cl.vars['pos'][:] = obj, PRB, POS
     set_proj(cl)
-    v = float(cl.min(cl.vars['prb'], cl.vars['obj'], cl.vars['pos'],
-                     cl.vars['proj'], cl.vars['tp']))
+    v = float(cl.min(cl.vars))
     free(cl)
     return v
 

@@ -387,8 +387,8 @@ class Laplacian2DTerm:
         l = self.lap(x)
         return self.c * cp.sum(reprod(l, l))
 
-    def gradient(self, grad, x):
-        grad += (2 * self.c) * self.lap(self.lap(x))
+    def gradient(self, grad, x, scale=1.0):
+        grad += (2 * self.c * scale) * self.lap(self.lap(x))
 
     def hessian3(self, x, g, e):
         lg, le = self.lap(g), self.lap(e)

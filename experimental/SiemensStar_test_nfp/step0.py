@@ -115,7 +115,7 @@ cl.vars['pos'][:] = cp.array(pos[cl.st_theta:cl.end_theta])
 cl.BH()
 
 # ---- Results ----------------------------------------------------------------
-my_pos_err = cl.vars['pos'].get() - cl.pos_init.get()
+my_pos_err = cl.vars['pos'][0].get() - cl.pos_init[0].get()
 all_pos_err = comm.gather(my_pos_err, root=0)
 
 if rank == 0:
@@ -125,7 +125,7 @@ if rank == 0:
         logger.info(f'position errors {axis} (pix): max={np.abs(e).max():.4f}  '
                     f'mean={np.abs(e).mean():.4f}  std={e.std():.4f}')
 
-    prb = cl.vars['prb'].get()
+    prb = cl.vars['prb'][0].get()
     proj = cl.vars['proj'].get()
 
     os.makedirs(os.path.dirname(args.h5_out) or '.', exist_ok=True)

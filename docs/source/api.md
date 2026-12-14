@@ -5,12 +5,14 @@
 ```{eval-rst}
 .. automodule:: holotomocupy.rec_mpi
 .. automodule:: holotomocupy.rec_nfp_mpi
+.. automodule:: holotomocupy.coded
 ```
 
 ## Operators
 
 ```{eval-rst}
 .. automodule:: holotomocupy.tomo
+.. automodule:: holotomocupy.lamino
 .. automodule:: holotomocupy.shift
 .. automodule:: holotomocupy.shift_fft
 .. automodule:: holotomocupy.propagation

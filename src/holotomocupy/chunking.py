@@ -274,7 +274,7 @@ class Chunking:
         # All three stages of chunk j run on stream[j % 3], so h2d -> compute
         # -> d2h is already ordered; the three remaining hazards are events,
         # not a host synchronize() per step, which drained the device and cost
-        # 1.1-1.4x (tests/performance/bench_chunking.py).
+        # 1.1-1.4x.
         ev_p = [cp.cuda.Event(disable_timing=True) for _ in range(3)]
         ev_g = [cp.cuda.Event(disable_timing=True) for _ in range(3)]
         rec_p, rec_g = [False] * 3, [False] * 3

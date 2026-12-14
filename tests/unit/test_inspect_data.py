@@ -48,11 +48,11 @@ CLEAN = cl.data.copy()
 
 
 def _frame(g):
-    return cl.data[g - cl.st_theta] if cl.st_theta <= g < cl.end_theta else None
+    return cl.data[0, g - cl.st_theta] if cl.st_theta <= g < cl.end_theta else None
 
 
 def _inspect():
-    return comm.bcast(report_data(cl.data, comm), root=0)
+    return comm.bcast(report_data(cl.data[0], comm), root=0)
 
 
 def _reset():
@@ -105,7 +105,7 @@ def test_bright_frame():
 
 def test_hot_pixel():
     _reset()
-    cl.data[:, HOT[0], HOT[1]] *= 5
+    cl.data[0, :, HOT[0], HOT[1]] *= 5
     r = _inspect()
     check(f'hot: hot_pixels == [{HOT}]', _px(r['hot_pixels']) == [HOT],
           f"{_px(r['hot_pixels'])}")
@@ -116,7 +116,7 @@ def test_hot_pixel():
 
 def test_dead_pixel():
     _reset()
-    cl.data[:, DEAD[0], DEAD[1]] = 0
+    cl.data[0, :, DEAD[0], DEAD[1]] = 0
     r = _inspect()
     check(f'dead: dead_pixels == [{DEAD}]', _px(r['dead_pixels']) == [DEAD],
           f"{_px(r['dead_pixels'])}")

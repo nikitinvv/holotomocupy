@@ -26,7 +26,7 @@ for n in (12, 16, 20, 32):
     cl = Tomo(n, 1, theta, 0, method="dr1")
     ref = (rm.radon_matrix("dr1", n, cl.nd) @ rm.from_image(img)
            ).reshape(len(theta), cl.nd)[:, ::-1]
-    got = cp.asnumpy(cl.R(cp.asarray(img[None].astype("float32"))))[:, 0].real
+    got = cp.asnumpy(cl.fwd(cp.asarray(img[None].astype("float32"))))[:, 0].real
     # R carries its own normalisation, so compare up to one positive scalar
     k = float((got * ref).sum() / (ref * ref).sum())
     res = float(np.linalg.norm(got - k * ref) / np.linalg.norm(got))

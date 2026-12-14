@@ -60,7 +60,7 @@ def test_tomo_R_adjoint():
     cl = Tomo(n, nz, theta, -1.0)
     u = cp.asarray(cx(nz, n, n))
     d = cp.asarray(cx(ntheta, nz, n))
-    Ru, RTd = cl.R(u), cl.RT(d)
+    Ru, RTd = cl.fwd(u), cl.adj(d)
     dot_close('Tomo R/RT adjoint', redot(Ru, d), redot(u, RTd), Ru, d)
 
 
@@ -212,7 +212,7 @@ def test_fbp_against_rec_tomo():
     r = np.sqrt(yy**2 + xx**2)
     disc = (0.5 * (1 - np.tanh((r - n / 5) / 1.5))).astype('complex64')
     u = cp.asarray(np.broadcast_to(disc, (nz, n, n)).copy())
-    rec = cl.fbp(cl.R(u), 'ramp').real
+    rec = cl.fbp(cl.fwd(u), 'ramp').real
     m = cp.asarray(np.broadcast_to(r < n / 2.2, (nz, n, n)).copy())
     # the ramp filter kills the zero frequency, so FBP recovers the object up
     # to a constant: compare the zero-mean fields, not the raw ones

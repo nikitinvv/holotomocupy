@@ -49,8 +49,7 @@ def harness(sigma=None, model='intensity', mask=True):
     """A Rec with only the detector-plane pieces filled in."""
     r = object.__new__(Rec)
     r.data_size = SIZE
-    r._mask_y = MY if mask else cp.ones_like(MY)
-    r._mask_x = MX if mask else cp.ones_like(MX)
+    r._W = MY * MX if mask else cp.ones_like(MY) * cp.ones_like(MX)
     r._dist_idx = 0
     r.psf_w = None if sigma is None else psf_taps(sigma)[1]
     r.model = model

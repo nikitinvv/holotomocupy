@@ -174,7 +174,7 @@ def project_chunked(cl, obj, nzc):
     d = cp.empty((cl.ntheta, nz, cl.nd), 'float32')
     for z0 in range(0, nz, nzc):
         z1 = min(z0 + nzc, nz)
-        d[:, z0:z1] = cl.R(cp.asarray(obj[z0:z1]))
+        d[:, z0:z1] = cl.fwd(cp.asarray(obj[z0:z1]))
     return d
 
 

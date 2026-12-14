@@ -252,6 +252,7 @@ experimental/*
 !experimental/ctxl_HT_4K_RD300_007p5nm/
 !experimental/ctxl_FT_4K_RD300_007p5nm/
 !experimental/AtomiumS2/
+!experimental/AtomiumS2_coded/
 !experimental/AtomiumL1_HT/
 tests/cond_study
 .*

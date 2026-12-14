@@ -55,12 +55,12 @@ def rel_l2(a, b):
 
 def time_rt(cl, d, reps):
     """Median wall time of one RT, in ms."""
-    cl.RT(d)                       # warm up (also builds the index)
+    cl.adj(d)                       # warm up (also builds the index)
     cp.cuda.Device().synchronize()
     ts = []
     for _ in range(reps):
         t0 = time.perf_counter()
-        cl.RT(d)
+        cl.adj(d)
         cp.cuda.Device().synchronize()
         ts.append((time.perf_counter() - t0) * 1e3)
     return float(np.median(ts))
@@ -76,8 +76,8 @@ def correctness(n, nz, ntheta, label):
     u = rand_obj(nz, n, 0)
     d = rand_sino(ntheta, nz, n, 1)
 
-    lhs = complex(cp.sum(cl.R(u) * cp.conj(d)))
-    rhs = complex(cp.sum(u * cp.conj(cl.RT(d))))
+    lhs = complex(cp.sum(cl.fwd(u) * cp.conj(d)))
+    rhs = complex(cp.sum(u * cp.conj(cl.adj(d))))
     err = abs(lhs - rhs) / abs(lhs)
     check("adjoint identity", err < 1e-5,
           f"|<Ru,d>-<u,RTd>|/|<Ru,d>| = {err:.2e}")
@@ -85,7 +85,7 @@ def correctness(n, nz, ntheta, label):
     # RT's own run-to-run spread: the shared-memory accumulation order is not
     # fixed, so this is the floor any comparison can reach.  It also catches a
     # race that only shows up sometimes.
-    spread = rel_l2(cl.RT(d), cl.RT(d))
+    spread = rel_l2(cl.adj(d), cl.adj(d))
     check("RT reproducible to float32 noise", spread < 1e-5,
           f"RT-vs-itself l2 {spread:.2e}")
 
@@ -114,8 +114,8 @@ def adjoint_sweep(nz=3, ntheta=97):
         cl = Tomo(n, nz, theta, mask_r=0.9)
         u = rand_obj(nz, n, 0)
         d = rand_sino(ntheta, nz, n, 1)
-        lhs = complex(cp.sum(cl.R(u) * cp.conj(d)))
-        rhs = complex(cp.sum(u * cp.conj(cl.RT(d))))
+        lhs = complex(cp.sum(cl.fwd(u) * cp.conj(d)))
+        rhs = complex(cp.sum(u * cp.conj(cl.adj(d))))
         err = abs(lhs - rhs) / abs(lhs)
         b = cl._bins['b']
         del cl, u, d
@@ -147,8 +147,8 @@ def pitch_sweep(nz=3, ntheta=97):
             nd = cl.nd
             u = rand_obj(nz, n, 0)
             d = rand_sino(ntheta, nz, nd, 1)
-            lhs = complex(cp.sum(cl.R(u) * cp.conj(d)))
-            rhs = complex(cp.sum(u * cp.conj(cl.RT(d))))
+            lhs = complex(cp.sum(cl.fwd(u) * cp.conj(d)))
+            rhs = complex(cp.sum(u * cp.conj(cl.adj(d))))
             err = abs(lhs - rhs) / abs(lhs)
             ok = err < 1e-5
             if not ok:
@@ -184,10 +184,10 @@ def cg_convergence(n, nz, ntheta, niter):
         ph += ((x - (2 * cx - 1) * .6)**2 + (y - (2 * cy - 1) * .6)**2
                < (.05 + .2 * r)**2)
     u0 = cp.asarray(ph.astype('complex64'))
-    d  = cl.R(u0)
+    d  = cl.fwd(u0)
 
     rec = cl.rec_tomo(d, niter)
-    res = float(cp.linalg.norm(cl.R(rec) - d) / cp.linalg.norm(d))
+    res = float(cp.linalg.norm(cl.fwd(rec) - d) / cp.linalg.norm(d))
     sol = rel_l2(rec, u0)
     check("CG residual converges", res < 1e-3, f"||Ru-d||/||d|| = {res:.4e}")
     check("CG recovers the phantom", sol < 0.1, f"||u-u0||/||u0|| = {sol:.4e}")

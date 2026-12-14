@@ -44,9 +44,7 @@ Two interpolants implement the same operator interface:
 * **`cubic`** — B-spline, 4×4 taps, mirrored edges.
 
 Cost of `fft` against `cubic` with the fused kernels (n = 1024, A100, m ≠ 1):
-about 1.2× for S/S*, ~8× for the derivatives, and 40–70× for the
-magnification-refining variants used when rho[tp] > 0 (still on cuPy).
-`tests/performance/bench_shift.py` measures it.
+about 1.2× for S/S*, ~8× for the derivatives.
 
 ## Choosing `upsample_type`: nearest or cubic
 

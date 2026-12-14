@@ -51,8 +51,8 @@ def test_cuda_kernels_compile():
     import cupy as cp
     from holotomocupy.tomo import Tomo
     cl = Tomo(32, 2, __import__('numpy').linspace(0, 3.14, 8, dtype='float32'), -1.0)
-    d = cl.R(cp.ones((2, 32, 32), dtype='complex64'))
-    check('Tomo.R compiles and runs', bool(cp.isfinite(d).all()), f'{tuple(d.shape)}')
+    d = cl.fwd(cp.ones((2, 32, 32), dtype='complex64'))
+    check('Tomo.fwd compiles and runs', bool(cp.isfinite(d).all()), f'{tuple(d.shape)}')
 
 
 def test_fft_backend():

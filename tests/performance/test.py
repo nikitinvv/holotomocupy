@@ -48,7 +48,6 @@ ap.add_argument('--nranks', type=int, default=0,
                 help='rank count to assume in --plan (default: the actual MPI size)')
 ap.add_argument('--shift_type', type=str, default='fft', help="'fft' (default) or 'cubic'")
 ap.add_argument('--fused',  type=int, default=1, help='1: fused cuFFTDx kernels (default), 0: cuPy')
-ap.add_argument('--tp',     type=float, default=0, help='rho for the magnification (0 = not refined)')
 ap.add_argument('--log',    type=str, default='perf.log',
                 help='log file path (rank 0; pass an empty string to disable file logging)')
 args_cli = ap.parse_args()
@@ -69,7 +68,7 @@ ndist           = 4
 # log header and Rec all quote the same number.
 ndistchunk = min(ndistchunk, ndist) if ndistchunk > 0 else ndist
 niter           = args_cli.niter                # short — measures steady-state per-iter cost
-rho             = [1, 0.05, 0.02, args_cli.tp]
+rho             = [1, 0.05, 0.02]
 mask            = 1.1
 lam_prbfit      = 1e-2                           # disable probe-fit regularization
 lam_laplacian   = 0
@@ -112,7 +111,6 @@ def _plan(nranks):
     host = {
         f'obj  3 x [{lnz}, {nobj}, {nobj}]':        3 * lnz * nobj * nobj * item,
         f'proj 3 x [{lth}, {nzobj}, {nobj}]':       3 * lth * nzobj * nobj * item,
-        f'proj_tmp [{ntheta}, {lnz}, {nobj}]':      ntheta * lnz * nobj * item,
         f'data [{ndist}, {lth}, {nz}, {n}]':        ndist * lth * nz * n * 4,
         'prb + pos (3 x each)':                     3 * ndist * nz * n * 8 + 4 * ndist * lth * 2 * 4,
     }
@@ -126,6 +124,7 @@ def _plan(nranks):
         f'prb staging 3 x [{ndistchunk}, {nz}, {n}]': 3 * ndistchunk * nz * n * 8,
         f'tomo fde [{nchunk}, {2*nobj}, {2*nobj}]':  nchunk * (2 * nobj)**2 * 8,
         f'tomo sino [{ntheta}, {nchunk}, {nobj}]':   ntheta * nchunk * nobj * 8,
+        f'tomo NCCL recv [{ntheta}, {nchunk}, {nobj}]': (nranks > 1) * ntheta * nchunk * nobj * 8,
         f'prop big [{nchunk}, {2*nz}, {2*n}]':       nchunk * (2 * nz) * (2 * n) * 8,
         f'shift plan [{nchunk}, {nzobj}, {nobj}]':   nchunk * nzobj * nobj * 8,
         f'ref [{ndist}, {nz}, {n}]':                 ndist * nz * n * 4,
@@ -272,7 +271,7 @@ if rank == 0:
     logger.warning(f"perf-test: n={n} nz={nz} nobj={nobj} nzobj={nzobj} "
                    f"ntheta={ntheta} ndist={ndist} nchunk={nchunk} "
                    f"ndistchunk={ndistchunk} niter={niter} "
-                   f"nranks={size} shift_type={shift_type} fused={args_cli.fused} tp={args_cli.tp}")
+                   f"nranks={size} shift_type={shift_type} fused={args_cli.fused}")
 cl = Rec(args)
 
 

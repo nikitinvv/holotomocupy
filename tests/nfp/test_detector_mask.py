@@ -41,7 +41,7 @@ z1                      = 5.110e-3                   # m  (sample–focus distan
 
 # ── Run config (step0-style) ──────────────────────────────────────────────────
 USE_MASK        = os.environ.get('MASK', '1') == '1'
-GAP             = int(os.environ.get('GAP', 21))   # dead gap between panels, px
+GAP             = int(os.environ.get('GAP', 32))   # dead gap between panels, px (multiple of 4: 4 panels + 3 gaps = n)
 path_out        = os.path.join(os.environ.get('OUT', '/local/vnikitin/test_nfp_mask_rings'),
                                f'gap{GAP}', 'mask' if USE_MASK else 'nomask')
 niter           = int(os.environ.get('NITER', 513))
@@ -165,7 +165,7 @@ if rank == 0:
 
 proj_gt = gen_proj(nobj, delta_beta)
 
-# ── Multi-panel detector mask: 4x4 panels of 240 px, dead gaps between ───────
+# ── Multi-panel detector mask: 4x4 panels of 232 px, dead gaps between ───────
 import tifffile
 panel = (n - 3 * GAP) // 4
 assert 4 * panel + 3 * GAP == n
@@ -230,15 +230,15 @@ if photons is not None:
     seeds = np.random.SeedSequence(20251119).spawn(ntheta)
     for j_local in range(cl.end_theta - cl.st_theta):
         rng = np.random.default_rng(seeds[cl.st_theta + j_local])
-        I   = cl.data[j_local].astype('float32')
-        cl.data[j_local] = rng.poisson(I * photons).astype('float32') / photons
+        I   = cl.data[0, j_local].astype('float32')
+        cl.data[0, j_local] = rng.poisson(I * photons).astype('float32') / photons
     if rank == 0:
         logger.info(f'Poisson noise: {photons} photons/pixel  '
                     f'(intensity std ≈ 1/sqrt(photons) = {1.0 / np.sqrt(photons):.4f})')
 
 
 if rank == 0:   # for plotting
-    np.save(os.path.join(os.path.dirname(path_out), 'data0.npy'), cl.data[0])
+    np.save(os.path.join(os.path.dirname(path_out), 'data0.npy'), cl.data[0, 0])
     np.save(os.path.join(os.path.dirname(path_out), 'proj_gt.npy'), cp.asnumpy(proj_gt))
 
 # ── Reconstruction: reset to initial guess, then BH (periodic tiff saves) ────

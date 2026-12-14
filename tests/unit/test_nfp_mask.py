@@ -65,8 +65,8 @@ def test_masked_pixels_do_not_enter_F0():
         _setup(cl)
         if bad is None:
             bad = (cl.mask_1d[0, 0, :N, None] * cl.mask_1d[0, 0, None, N:]) == 0
-        cl.data[:, bad] += 5.0            # garbage only where the mask is 0
-        errs[oob] = cl.min(cl.vars['prb'], cl.vars['proj'], cl.vars['pos'])
+        cl.data[0][:, bad] += 5.0           # garbage only where the mask is 0
+        errs[oob] = cl.min(cl.vars)
     check('some pixels are masked', bad.any(), f'{int(bad.sum())} of {N * N}')
     check('masked F0 ignores the corrupted pixels', errs[True] < 1e-6 * errs[False],
           f'masked {errs[True]:.3e}  unmasked {errs[False]:.3e}')

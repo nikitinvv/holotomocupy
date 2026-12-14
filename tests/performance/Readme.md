@@ -223,7 +223,7 @@ point is the timing breakdown, not the reconstruction.
 pip install -e .                      # from the repo root
 ```
 Needs `cupy` (matching the CUDA toolkit), `mpi4py` built against the site MPI,
-plus `numpy`, `h5py`, `psutil`, `nvtx`, `tifffile`, `matplotlib`, `pandas`.
+plus `numpy`, `h5py`, `psutil`, `tifffile`, `matplotlib`, `pandas`.
 The CUDA kernels ship as source and are JIT-compiled by CuPy on first use —
 iteration 0 therefore absorbs that compile. Both benchmarks default to
 `--niter 1`, so the one reported iteration *includes* the JIT cost. Append

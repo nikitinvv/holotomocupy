@@ -40,9 +40,9 @@ def make(nprb, lam=0.0, model='intensity', shift='fft', lap=0.0):
 def state(cl, rng):
     npb = cl.nprb
     cx = lambda *s: (rng.standard_normal(s) + 1j * rng.standard_normal(s)).astype('complex64')
-    prb = (1 + 0.2 * cx(npb, npb)).astype('complex64')
+    prb = (1 + 0.2 * cx(1, npb, npb)).astype('complex64')
     proj = (0.1 * cx(NOBJ, NOBJ)).astype('complex64')
-    pos = (3 * rng.standard_normal((NPOS, 2))).astype('float32')
+    pos = (3 * rng.standard_normal((1, NPOS, 2))).astype('float32')
     data = (np.abs(rng.standard_normal((NPOS, N, N))) + 0.5).astype('float32')
     ref = (1 + 0.1 * rng.standard_normal((N, N))).astype('float32')
     return prb, proj, pos, data, ref
@@ -64,7 +64,7 @@ def grad(cl):
 
 
 def energy(cl, prb, proj, pos):
-    return cl.min(cp.asarray(prb), cp.asarray(proj), cp.asarray(pos))
+    return cl.min({'prb': cp.asarray(prb), 'proj': cp.asarray(proj), 'pos': cp.asarray(pos)})
 
 
 def main():

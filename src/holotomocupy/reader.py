@@ -404,7 +404,7 @@ class Reader:
         return out
 
     def read_checkpoint(self, path, out_obj=None, out_prb=None, out_pos=None,
-                        out_bd=None, out_tp=None):
+                        out_bd=None):
         """Read a checkpoint saved at a coarser resolution and upsample.
 
         Scale is inferred automatically from checkpoint n vs self.n.
@@ -419,10 +419,6 @@ class Reader:
         prb  : upsampled in y and x by scale.
         obj  : upsampled in x and y by scale; z remapped to the finer grid.
         pos  : multiplied by scale (pixel coords scale with resolution).
-        tp   : (ndist, 2, 2) shrinkage parameters (A, B), NOT scaled by binning --
-               shrink is a unitless ratio. A checkpoint written before shrinkage
-               became a variable has no /tp, in which case out_tp is left alone
-               and rank 0 logs a warning.
         """
         # --- infer scale and probe on rank 0, broadcast ---
         prb_np = np.empty((self.ndist, self.nz, self.n), dtype='complex64')
@@ -560,43 +556,13 @@ class Reader:
             if not np.isnan(bd_arr[0]):
                 out_bd[0] = float(bd_arr[0])
 
-        tp_np = self._read_tp(path)
-        if out_tp is not None and tp_np is not None:
-            out_tp[:] = cp.asarray(tp_np) if isinstance(out_tp, cp.ndarray) else tp_np
-
         return {'obj': out_obj, 'prb': out_prb, 'pos': out_pos,
-                'bd': float(bd_arr[0]), 'tp': tp_np}
+                'bd': float(bd_arr[0])}
 
-    def _read_tp(self, path):
-        """Rank-0 read of /tp from a checkpoint, broadcast to all ranks.
-
-        Returns None (and warns on rank 0) when the checkpoint predates the
-        shrinkage variable, so the caller can keep whatever tp it already has.
-        """
-        has = np.zeros(1, dtype='int32')
-        tp  = np.zeros((self.ndist, 2, 2), dtype='float32')
-        if self.rank == 0:
-            with h5py.File(path, 'r') as f:
-                if 'tp' in f:
-                    has[0] = 1
-                    tp[:] = f['tp'][:self.ndist].astype('float32')
-                elif not getattr(self, '_warned_no_tp', False):
-                    # once per reader: recompute_conv walks every checkpoint of
-                    # a level, and they are all legacy or all not
-                    self._warned_no_tp = True
-                    logger.warning(f'read_checkpoint: {path} has no /tp dataset '
-                                   f'(legacy checkpoint); leaving tp unchanged.')
-        self.comm.Bcast(has, root=0)
-        if not has[0]:
-            return None
-        self.comm.Bcast(tp, root=0)
-        return tp
-
-    def read_pos_checkpoint(self, path, out=None, out_tp=None):
+    def read_pos_checkpoint(self, path, out=None):
         """Read positions from a checkpoint file and upsample to current resolution.
 
-        Scale is inferred from the checkpoint probe size vs self.n. `out_tp`, if
-        given, additionally picks up the shrinkage parameters (unscaled).
+        Scale is inferred from the checkpoint probe size vs self.n.
         """
         if self.rank == 0:
             with h5py.File(path, 'r') as f:
@@ -616,12 +582,6 @@ class Reader:
             out = cp.array(pos_up)
         else:
             out[:] = cp.array(pos_up, dtype='float32') if isinstance(out, cp.ndarray) else pos_up
-
-        if out_tp is not None:
-            tp_np = self._read_tp(path)
-            if tp_np is not None:
-                out_tp[:] = (cp.asarray(tp_np) if isinstance(out_tp, cp.ndarray)
-                             else tp_np)
         return out
 
     def read_obj_unbin(self, out):

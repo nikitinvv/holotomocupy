@@ -209,8 +209,8 @@ if photons is not None:
     seeds = np.random.SeedSequence(20251119).spawn(ntheta)
     for j_local in range(cl.end_theta - cl.st_theta):
         rng = np.random.default_rng(seeds[cl.st_theta + j_local])
-        I   = cl.data[j_local].astype('float32')
-        cl.data[j_local] = rng.poisson(I * photons).astype('float32') / photons
+        I   = cl.data[0, j_local].astype('float32')
+        cl.data[0, j_local] = rng.poisson(I * photons).astype('float32') / photons
     if rank == 0:
         logger.info(f'Poisson noise: {photons} photons/pixel  '
                     f'(intensity std ≈ 1/sqrt(photons) = {1.0 / np.sqrt(photons):.4f})')
@@ -225,8 +225,8 @@ cl.BH()
 
 
 # ── Collect & write final HDF5 (step0 pattern) ───────────────────────────────
-pos_final_local = cl.vars['pos'].get()
-pos_init_local  = cl.pos_init.get()
+pos_final_local = cl.vars['pos'][0].get()
+pos_init_local  = cl.pos_init[0].get()
 pos_drift_local = pos_final_local - pos_init_local        # change from init guess
 
 all_pos_final = comm.gather(pos_final_local, root=0)
@@ -246,7 +246,7 @@ if rank == 0:
     _stats('recovered  vs GT  (pos_final     - pos_gt)',   pos_recov_err)
     _stats('drift from init   (pos_final - pos_init)',     pos_drift)
 
-    prb_np  = cl.vars['prb'].get()
+    prb_np  = cl.vars['prb'][0].get()
     proj_np = cl.vars['proj'].get()
 
     h5_out = os.path.join(path_out, 'result.h5')

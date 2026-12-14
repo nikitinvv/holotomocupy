@@ -4,7 +4,8 @@ import cupy as cp
 import cupyx.scipy.fft as cufft
 from .cuda_kernels import (gather_kernel, sample_tiles_kernel,
                            scatter_binned_kernel)
-from .utils import redot, logger
+from .utils import redot, logger, timer, circular_mask
+from .mpi_functions import DeviceAlltoall, get_local_chunk, nccl_from_mpi, nccl_usable
 
 # RT's largest tile, and the cap on samples per block.  Both measured on an
 # A100 over n = 256..4736; 64 is also as large as 48 kB of shared memory allows.
@@ -27,12 +28,19 @@ def choose_E(nd):
 class Tomo:
     """Functionality for Radon transforms and exp"""
 
-    def __init__(self, n, nz, theta, mask_r, method='init', E=None):
+    def __init__(self, n, nz, theta, mask_r, method='init', E=None,
+                 local_nz=None, gpu_batch=None, comm=None):
         """Radon transform of an n x n object onto nd detector pixels.
 
         method 'init': nd = n, integer frequency grid, nfreq = nd.
         method 'dr1':  nd = 1.5n, half-integer grid on nfreq = nd + 2E,
                        double-ray taper.  E defaults to choose_E(nd).
+
+        fwd/adj on GPU arrays act on at most nz z-slices with every angle.  On
+        host arrays (Lamino's interface) they map this rank's local_nz-slice
+        z-slab to its angles: on more than one rank (comm, one GPU each) every
+        nz-slice chunk goes to the angle owners through NCCL as it leaves the
+        GPU; on one rank the chunks stream through gpu_batch straight into proj.
         """
         if method not in ('init', 'dr1'):
             raise ValueError(f"method must be 'init' or 'dr1', got {method!r}")
@@ -94,18 +102,7 @@ class Tomo:
 
         self._kpars = (nfreq, int(method == 'dr1'))   # kernel tail args
 
-        if mask_r > 0:
-            t1d = np.linspace(-1, 1, self.n)
-            x, y = np.meshgrid(t1d, t1d)
-            circ  = (x**2 + y**2 < mask_r).astype("float32")
-            g     = np.exp(-(20**2) * (x**2 + y**2))
-            fcirc = np.fft.fftshift(np.fft.fft2(np.fft.fftshift(circ)))
-            fg    = np.fft.fftshift(np.fft.fft2(np.fft.fftshift(g)))
-            mask  = np.fft.fftshift(np.fft.ifft2(np.fft.fftshift(fcirc * fg))).real.astype("float32")
-            mask /= np.amax(mask)
-        else:
-            mask = 1.0
-
+        mask = circular_mask(self.n, mask_r)
         self.mask = mask
         phi *= cp.array(mask / (n * np.sqrt(n * self.ntheta)))
         self.pars = m, mua, phi, c2dfftshift
@@ -118,6 +115,48 @@ class Tomo:
         self._plan_1d  = cufft.get_fft_plan(self._buf_sino, axes=(-1,),    value_type='C2C')
 
         self._bins = None             # RT's index, built on first use
+
+        self.gpu_batch = gpu_batch
+        self.transport = 'none'
+        if comm is not None and comm.Get_size() > 1:
+            if not nccl_usable(comm):
+                raise RuntimeError("Tomo on several ranks needs NCCL and one GPU per rank")
+            self._nccl_init(comm, local_nz)
+
+    def _nccl_init(self, comm, local_nz):
+        """Lockstep z-chunks: at step s every rank sends R of its slices
+        s*nz.. to the angle owners.  Peers' slab sizes may differ, so a step's
+        chunk sizes cq (0 past a slab's end) are per peer."""
+        P, self._rank = comm.Get_size(), comm.Get_rank()
+        nzs = comm.allgather(int(local_nz))
+        self._z0 = np.concatenate(([0], np.cumsum(nzs)[:-1]))   # each slab's first slice
+        nts = [e - s for s, e in (get_local_chunk(self.ntheta, q, P) for q in range(P))]
+        self._lt = nts[self._rank]
+        nc, a2a, self._steps = nccl_from_mpi(comm), {}, []
+        for s in range(-(-max(nzs) // self._nz)):
+            cq = tuple(max(0, min(self._nz, m - s * self._nz)) for m in nzs)
+            if cq not in a2a:         # sends (nt_q, cs, nd), receives (lt, cq, nd)
+                a2a[cq] = DeviceAlltoall(nc, self._rank, [t * cq[self._rank] * self.nd for t in nts],
+                                         [self._lt * c * self.nd for c in cq])
+            self._steps.append((cq, a2a[cq]))
+        self._recv = cp.empty(self._lt * self._nz * P * self.nd, dtype='complex64')
+        self.transport = 'nccl'
+
+    def _host_blocks(self, host, cq, s, h2d):
+        """The received blocks (lt, cq, nd), one per peer, to or from their
+        z-columns of host [lt, nz_total, nd] (pinned): one strided copy each."""
+        rt = cp.cuda.runtime
+        st, b = cp.cuda.get_current_stream().ptr, 8 * self.nd
+        pitch, off = host.shape[1] * b, 0
+        for q, c in enumerate(cq):
+            if c:
+                h = host.ctypes.data + int(self._z0[q] + s * self._nz) * b
+                d = self._recv.data.ptr + off * 8
+                if h2d:
+                    rt.memcpy2DAsync(d, c * b, h, pitch, c * b, self._lt, rt.memcpyHostToDevice, st)
+                else:
+                    rt.memcpy2DAsync(h, pitch, d, c * b, c * b, self._lt, rt.memcpyDeviceToHost, st)
+            off += self._lt * c * self.nd
 
     # ----------------------------------------------------------------- bins
 
@@ -230,8 +269,29 @@ class Tomo:
                 f"index {mb:.0f} MB, duplication "
                 f"{c.sum() / (self.ntheta * self.nfreq):.2f}x")
 
-    def R(self, obj):
-        """Radon transform"""
+    @timer
+    def fwd(self, obj, proj=None):
+        """Radon transform.  obj on the GPU, [<= nz, n, n]: returns
+        [ntheta, nz, nd], every angle.  obj on the host, this rank's z-slab:
+        writes proj [local angles, nzobj, nd], nz slices at a time through the
+        GPU, then to the angle owners (NCCL) or straight into proj (one rank)."""
+        if not isinstance(obj, cp.ndarray):
+            if self.transport == 'nccl':
+                for s, (cq, a2a) in enumerate(self._steps):
+                    z, cs = s * self._nz, cq[self._rank]
+                    send = self.fwd(cp.asarray(obj[z:z + cs])) if cs else self._recv[:0]
+                    a2a.forward(send, self._recv)
+                    if self._lt:          # same stream: the next step waits for it
+                        self._host_blocks(proj, cq, s, h2d=False)
+                cp.cuda.get_current_stream().synchronize()
+            else:
+                @self.gpu_batch(axis_out=1, axis_inp=0, nout=1)
+                def _fwd(self, out, obj):
+                    out[:] = self.fwd(obj)
+
+                _fwd(self, proj, obj)
+            return proj
+
         nz = obj.shape[0]
         n  = self.n
         m, mua, phi, c2dfftshift = self.pars
@@ -268,8 +328,34 @@ class Tomo:
             result = result.real
         return cp.ascontiguousarray(result)
 
-    def RT(self, data):
-        """Adjoint Radon transform"""
+    @timer
+    def adj(self, data, obj=None):
+        """Adjoint Radon transform.  data on the GPU, [ntheta, <= nz, nd]:
+        returns [nz, n, n].  data on the host, this rank's angles: writes obj
+        (its z-slab), the reverse of fwd."""
+        if not isinstance(data, cp.ndarray):
+            if self.transport == 'nccl':
+                for s, (cq, a2a) in enumerate(self._steps):
+                    z, cs = s * self._nz, cq[self._rank]
+                    if self._lt:
+                        self._host_blocks(data, cq, s, h2d=True)
+                    send = cp.empty(self.ntheta * cs * self.nd, dtype='complex64')
+                    a2a.backward(self._recv, send)
+                    if cs:
+                        u = self.adj(send.reshape(self.ntheta, cs, self.nd))
+                        if isinstance(obj, np.ndarray):
+                            u.get(out=obj[z:z + cs])
+                        else:
+                            obj[z:z + cs] = u
+                cp.cuda.get_current_stream().synchronize()
+            else:
+                @self.gpu_batch(axis_out=0, axis_inp=1, nout=1)
+                def _adj(self, out, data):
+                    out[:] = self.adj(data)
+
+                _adj(self, obj, data)
+            return obj
+
         nz = data.shape[1]
         n  = self.n
         E  = self.E
@@ -406,7 +492,7 @@ class Tomo:
         # the object grid has n, so RT (and hence R^T R) scales with nd/n.
         norm_const = np.float32(np.sqrt(self.n / self.ntheta) * self.n / self.nd)
         data = cp.asarray(data)
-        res = self.RT(self._filter_sino(data, filter_name))
+        res = self.adj(self._filter_sino(data, filter_name))
         res *= norm_const
         return  res
 
@@ -417,13 +503,13 @@ class Tomo:
             return np.linalg.norm(Ru - d) ** 2
 
         u  = cp.zeros([d.shape[1], self.n, self.n], dtype=d.dtype)
-        Ru = self.R(u)
+        Ru = self.fwd(u)
         for k in range(niter):
             if k % 32 == 0:
                 logger.info(f"rec_tomo iter {k}: err={minf(Ru, d):.6e}")
             tmp   = 2 * (Ru - d)
-            grad  = self.RT(tmp)
-            Rgrad = self.R(grad)
+            grad  = self.adj(tmp)
+            Rgrad = self.fwd(grad)
             if k == 0:
                 eta  = -grad
                 Reta = -Rgrad
